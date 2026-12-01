@@ -75,6 +75,7 @@ import {
   buildOrderCandidatePlan,
   buildSupplyPools,
   chooseRoomSplit,
+  agedShapeKey,
   classRank,
   combinationKey,
   compareBookingPriority,
@@ -86,8 +87,25 @@ import {
   supplyTarget,
   hotelSetCapacity,
   toRoomNeeds,
+  withChildAges,
 } from "./hotel-allocation.planner";
 import { deriveSpecialNotes } from "./booking-notes";
+import {
+  HotelSelectionConfig,
+  resolveHotelSelectionConfig,
+} from "./hotel-selection/config";
+import { EngineBundle, runHotelSelection } from "./hotel-selection/engine";
+import {
+  leftOutWarnings,
+  mergeHotels,
+  multiRoomCombinations,
+  roomPlanOf,
+  toEngineHotels,
+  toPlannedCandidates,
+} from "./hotel-selection/recommendation";
+import { sanitizeHotels, SanitizeResult } from "./hotel-selection/sanitize";
+import { detectFlightSituations } from "./hotel-selection/weights";
+import { PayAtPropertyMode } from "../common/constants/hotel-selection.constants";
 import { BookHotelRequestDto } from "./dto/book-hotel-request.dto";
 import { daysBetween } from "./stay-dates";
 import { todayIn } from "./stay-dates";
@@ -135,6 +153,9 @@ const taxDetails = (rate?: AvailabilityRoomRate) => ({
 const chargesTaxAtHotel = (rates: Array<AvailabilityRoomRate | undefined>) =>
   rates.some((rate) => (rate?.taxesAtProperty ?? []).length > 0);
 
+/** The supplier search for a flight's hotels failed. */
+class HotelSearchFailedError extends Error {}
+
 interface AllocationRunContext {
   flight: CancelledFlightEntity;
   stay: StayDates;
@@ -142,6 +163,8 @@ interface AllocationRunContext {
   requestId: string;
   requestLogger: Logger;
   runId: string;
+  /** The hotel selection settings of this flight, set when the run plans with the selection engine. */
+  selection?: HotelSelectionConfig;
   /** Caps new booking attempts per PNR in this pass (recovery pass: 1). */
   maxNewAttemptsPerPnr?: number;
   /** Started by a user: counts toward the retry limit if it reached the supplier. */
@@ -499,8 +522,8 @@ export class HotelAllocationService implements OnApplicationBootstrap {
     return { min, preferred: Math.max(rule?.preferred ?? 0, min) };
   }
 
-  // Adults/children only, no ages - bookings never carry child ages, so an
-  // ages-aware key never matches a real rate.
+  // Adults/children only, no ages: rates are matched by room size. Searches
+  // tell rooms apart by child ages (agedShapeKey).
   private roomShapeKey(occupancy: {
     adults: number;
     children: number;
@@ -614,10 +637,14 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       this.validateSplit(booking.adults, booking.children, fallback),
     );
 
+    // The supplier prices a room by its children's ages: search with the
+    // booking's own ages (bookings made before ages were recorded have none).
     return {
       plan: {
-        preferred: configured.preferred,
-        fallbacks: validFallbacks,
+        preferred: withChildAges(configured.preferred, booking.childAges),
+        fallbacks: validFallbacks.map((fallback) =>
+          withChildAges(fallback, booking.childAges),
+        ),
       },
     };
   }
@@ -2481,6 +2508,99 @@ export class HotelAllocationService implements OnApplicationBootstrap {
   }
 
   /**
+   * One supplier search at the airline's largest radius preference, for the
+   * hotel selection engine: every hotel it may need, with consistent prices.
+   * Rooms are searched by occupancy; multi-room splits are also searched as
+   * whole orders when the supplier supports it, so a PNR's rooms can be booked
+   * together in one hotel. Hotels with no star rating and rates with no price
+   * are dropped and implausible room counts capped; what was dropped is
+   * returned for the response warnings. Hotel content is saved unless readOnly.
+   */
+  async searchHotelsAtLargestRadius(input: {
+    flight: CancelledFlightEntity;
+    stay: { checkIn: string; checkOut: string };
+    occupancies: RoomOccupancy[];
+    /** Multi-room splits to search as whole orders. */
+    combinations?: RoomOccupancy[][];
+    radiusPreferencesKm: number[];
+    residency: string | null;
+    requestId: string;
+    requestLogger: Logger;
+    /** Previews only: use fetched hotel content without saving it. */
+    readOnly?: boolean;
+  }): Promise<SanitizeResult> {
+    const { flight, stay, requestId, requestLogger } = input;
+    const radius = input.radiusPreferencesKm[input.radiusPreferencesKm.length - 1];
+    const airport = {
+      iataCode: flight.departureAirport.iataCode,
+      latitude: Number(flight.departureAirport.latitude),
+      longitude: Number(flight.departureAirport.longitude),
+    };
+    const unique = [
+      ...new Map(
+        input.occupancies.map((room) => [agedShapeKey(room), room] as const),
+      ).values(),
+    ];
+    const noHotels = (error: unknown): AvailabilityHotel[] => {
+      if (error instanceof NotFoundException) return [];
+      throw error;
+    };
+    const options = { residency: input.residency, radius };
+    const [found, foundOrders] = await Promise.all([
+      this.hotelProvider
+        .searchNearbyHotelsWithOccupancies(
+          airport,
+          stay.checkIn,
+          stay.checkOut,
+          unique,
+          requestId,
+          requestLogger,
+          options,
+        )
+        .catch(noHotels),
+      input.combinations?.length && this.hotelProvider.searchMultiRoomOrders
+        ? this.hotelProvider
+            .searchMultiRoomOrders!(
+              airport,
+              stay.checkIn,
+              stay.checkOut,
+              input.combinations,
+              requestId,
+              requestLogger,
+              options,
+            )
+            .catch(noHotels)
+        : Promise.resolve([] as AvailabilityHotel[]),
+    ]);
+    const readOnly = input.readOnly ?? false;
+    const open = await this.hotelContentService.enrichSearchResults(
+      found,
+      requestId,
+      requestLogger,
+      readOnly,
+    );
+    const openOrders = await this.hotelContentService.enrichSearchResults(
+      foundOrders,
+      requestId,
+      requestLogger,
+      readOnly,
+    );
+    const result = sanitizeHotels(mergeHotels(open, openOrders));
+    requestLogger.info("Hotel search at the largest radius preference", {
+      context: this.context,
+      flightId: flight.id,
+      radiusKm: radius,
+      supplierHotels: found.length,
+      orderHotels: foundOrders.length,
+      afterContentFilter: open.length + openOrders.length,
+      afterSanitize: result.hotels.length,
+      dropped: result.dropped,
+      cappedAllotments: result.cappedAllotments.length,
+    });
+    return result;
+  }
+
+  /**
    * Availability for the PNRs' room splits, searched ring by ring (10 more each
    * time, up to maxRadius) until each split has enough rooms at hotels meeting
    * its PNRs' minimum stars; a given radius searches only that ring. Multi-room
@@ -2531,11 +2651,14 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       needed: number,
       asSet = false,
     ) => {
+      // Rooms with children of different ages are searched separately: the
+      // supplier prices a room by the ages of its children.
+      const agedCombination = rooms.map(agedShapeKey).sort().join("+");
       const key = asOrder
-        ? `order:${combinationKey(rooms)}`
+        ? `order:${agedCombination}`
         : asSet
-          ? `set:${combinationKey(rooms)}`
-          : shapeKey(rooms[0]);
+          ? `set:${agedCombination}`
+          : agedShapeKey(rooms[0]);
       const list = lists.get(key) ?? {
         rooms,
         asOrder,
@@ -2623,7 +2746,7 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           short
             .filter((l) => !l.asOrder)
             .flatMap((l) => (l.asSet ? l.rooms : [l.rooms[0]]))
-            .map((room) => [shapeKey(room), room] as const),
+            .map((room) => [agedShapeKey(room), room] as const),
         ).values(),
       ];
       const combinations = short.filter((l) => l.asOrder).map((l) => l.rooms);
@@ -2713,6 +2836,9 @@ export class HotelAllocationService implements OnApplicationBootstrap {
     rows: HotelAllocationRecord[],
   ): Promise<void> {
     const { flight, stay, requestId, requestLogger } = run;
+    if (config.hotelSelection.engine !== "legacy") {
+      run.selection = await this.selectionConfigFor(flight, true);
+    }
     const fresh = await this.cancelledFlightsRepository.findFreshPlanBookingIds(
       flight.id,
       config.hotelBooking.bookingPlanTtlMs,
@@ -2732,6 +2858,9 @@ export class HotelAllocationService implements OnApplicationBootstrap {
     });
     if (needsPlan.length === 0) {
       return;
+    }
+    if (run.selection) {
+      return this.planWithSelectionEngine(run, needsPlan);
     }
 
     const plans: Array<{ booking: BookingEntity; plan: RoomSplitPlan }> = [];
@@ -3048,6 +3177,16 @@ export class HotelAllocationService implements OnApplicationBootstrap {
         `No eligible bookings found for flight '${flightId}'`,
       );
     }
+    if (config.hotelSelection.engine !== "legacy") {
+      return this.previewWithSelectionEngine(
+        flight,
+        stay,
+        bookings,
+        requestId,
+        requestLogger,
+      );
+    }
+
     // The run's booking order: higher class first, then its PNR priority.
     const ordered = [...bookings].sort(compareBookingPriority);
 
@@ -3306,6 +3445,426 @@ export class HotelAllocationService implements OnApplicationBootstrap {
         rates: pool.rateKeys.size,
       })),
       splits: output,
+    };
+  }
+
+  /**
+   * The settings a flight's hotel selection runs use: those frozen on the
+   * flight at its first allocation run, else the airline's own over the
+   * platform defaults. Freezing keeps retries and recovery passes consistent.
+   */
+  private async selectionConfigFor(
+    flight: CancelledFlightEntity,
+    freeze: boolean,
+  ): Promise<HotelSelectionConfig> {
+    if (flight.allocationConfig) {
+      return flight.allocationConfig as unknown as HotelSelectionConfig;
+    }
+    const selection = resolveHotelSelectionConfig(
+      await this.cancelledFlightsRepository.findHotelSelectionOverrides(
+        flight.airlineId,
+      ),
+    );
+    if (freeze) {
+      await this.cancelledFlightsRepository.saveAllocationConfig(
+        flight.id,
+        selection,
+      );
+      flight.allocationConfig = selection as unknown as Record<string, unknown>;
+    }
+    return selection;
+  }
+
+  /**
+   * Runs the hotel selection engine for these PNRs (already in booking
+   * order): their room splits, one search at the airline's largest radius
+   * (multi-room splits also as whole orders: all of a PNR's rooms in one
+   * hotel), then every PNR placed by cabin and radius ring. Used by the
+   * recommendation and by the real allocation, so they cannot differ.
+   */
+  private async selectHotels(
+    flight: CancelledFlightEntity,
+    stay: StayDates,
+    ordered: BookingEntity[],
+    selection: HotelSelectionConfig,
+    requestId: string,
+    requestLogger: Logger,
+    readOnly: boolean,
+  ) {
+    const plans = new Map<number, RoomSplitPlan>();
+    const invalid = new Map<number, string>();
+    for (const booking of ordered) {
+      const split = this.resolveRoomSplitPlan(booking, requestLogger);
+      if (split.plan) plans.set(booking.id, split.plan);
+      else invalid.set(booking.id, split.reason ?? "no room split");
+    }
+    const airportPoint = {
+      latitude: Number(flight.departureAirport.latitude),
+      longitude: Number(flight.departureAirport.longitude),
+    };
+
+    let searched: SanitizeResult = { hotels: [], dropped: [], cappedAllotments: [] };
+    if (plans.size > 0) {
+      const splits = [...plans.values()].flatMap((plan) => [
+        plan.preferred,
+        ...plan.fallbacks,
+      ]);
+      try {
+        searched = await this.searchHotelsAtLargestRadius({
+          flight,
+          stay,
+          occupancies: splits.flat(),
+          combinations: multiRoomCombinations(splits),
+          radiusPreferencesKm: selection.radiusPreferencesKm,
+          residency: this.majorityResidency(ordered),
+          requestId,
+          requestLogger,
+          readOnly,
+        });
+      } catch (error: any) {
+        requestLogger.error("Hotel availability search failed", {
+          context: this.context,
+          flightId: flight.id,
+          error: error?.message,
+        });
+        throw new HotelSearchFailedError(
+          `Hotel availability search failed: ${error?.message ?? error}`,
+        );
+      }
+    }
+    const mapped = toEngineHotels(searched.hotels, airportPoint, config.currency);
+    const nights = daysBetween(stay.checkIn, stay.checkOut);
+    const situations = detectFlightSituations({
+      now: new Date(),
+      airportTimeZone: flight.departureAirport.timezone,
+      nights,
+      pnrCount: ordered.length,
+    });
+    const result = runHotelSelection({
+      config: selection,
+      hotels: mapped.hotels,
+      pnrs: ordered.flatMap((booking, index) => {
+        const plan = plans.get(booking.id);
+        return plan
+          ? [
+              {
+                id: booking.id,
+                pnr: booking.pnr,
+                cabin: booking.travelClass,
+                splits: [plan.preferred, ...plan.fallbacks],
+                order: index + 1,
+              },
+            ]
+          : [];
+      }),
+      nights,
+      fallbackSupplyRatio: config.hotelBooking.supplyBufferRatio,
+      situations,
+    });
+    return { plans, invalid, searched, mapped, situations, result };
+  }
+
+  /**
+   * Plans the PNRs of an allocation run with the hotel selection engine and
+   * saves, for each, the chosen hotel first and its fallbacks after it: the
+   * booking loop then tries them in that order. A PNR with no eligible room
+   * (cabin minimum stars, radius preferences, pay-at-property mode) is failed
+   * with the reason, for manual handling; its stars minimum is never lowered.
+   */
+  private async planWithSelectionEngine(
+    run: AllocationRunContext,
+    needsPlan: BookingEntity[],
+  ): Promise<void> {
+    const { flight, stay, requestId, requestLogger } = run;
+    const ordered = [...needsPlan].sort(compareBookingPriority);
+    const { invalid, searched, result } = await this.selectHotels(
+      flight,
+      stay,
+      ordered,
+      run.selection!,
+      requestId,
+      requestLogger,
+      false,
+    );
+
+    for (const [bookingId, reason] of invalid) {
+      await this.cancelledFlightsRepository.markPnrFailed(
+        bookingId,
+        `Invalid passenger data: ${reason}`,
+        requestLogger,
+      );
+    }
+    for (const entry of result.unallocated) {
+      await this.cancelledFlightsRepository.markPnrFailed(
+        entry.pnrId,
+        entry.reason,
+        requestLogger,
+      );
+    }
+    if (result.warnings.length > 0) {
+      requestLogger.warn("Hotel selection warnings", {
+        context: this.context,
+        flightId: flight.id,
+        warnings: result.warnings,
+      });
+    }
+
+    const hotels = new Map(searched.hotels.map((hotel) => [hotel.hotelCode, hotel]));
+    const entries = result.assignments.flatMap((assignment) => {
+      const candidates = toPlannedCandidates(
+        assignment.candidates,
+        hotels,
+        config.currency,
+      );
+      return candidates.length > 0
+        ? [
+            {
+              bookingId: assignment.pnrId,
+              roomPlan: roomPlanOf(assignment.bundle),
+              candidates,
+            },
+          ]
+        : [];
+    });
+    if (entries.length === 0) {
+      return;
+    }
+    await this.cancelledFlightsRepository.savePnrPlans(
+      flight.id,
+      randomUUID(),
+      config.hotelProvider.name,
+      entries,
+      requestLogger,
+    );
+  }
+
+  /**
+   * The recommendation with the hotel selection engine: one search at the
+   * airline's largest radius preference, then every PNR placed by cabin
+   * (First first) and radius ring, scored room by room (stars, price,
+   * distance, capacity; pay-at-property fees per the airline's mode). Fees stay
+   * in the hotel's currency and are never added to the USD room cost. Read
+   * only: nothing is saved, held, charged or booked.
+   */
+  private async previewWithSelectionEngine(
+    flight: CancelledFlightEntity,
+    stay: StayDates,
+    bookings: BookingEntity[],
+    requestId: string,
+    requestLogger: Logger,
+  ) {
+    const ordered = [...bookings].sort(compareBookingPriority);
+    const selection = await this.selectionConfigFor(flight, false);
+    let selected: Awaited<ReturnType<HotelAllocationService["selectHotels"]>>;
+    try {
+      selected = await this.selectHotels(
+        flight,
+        stay,
+        ordered,
+        selection,
+        requestId,
+        requestLogger,
+        true,
+      );
+    } catch (error: any) {
+      if (error instanceof HotelSearchFailedError) {
+        throw new ServiceUnavailableException(error.message);
+      }
+      throw error;
+    }
+    const { plans, invalid, searched, mapped, situations, result } = selected;
+
+    // Room and board of each rate from the search; hotel details (address,
+    // contact) from stored content, fetched read-only if missing.
+    const rateByKey = new Map<string, AvailabilityRoomRate>();
+    for (const hotel of searched.hotels) {
+      for (const rate of hotel.rates) rateByKey.set(rate.rateKey, rate);
+    }
+    const engineHotels = new Map(mapped.hotels.map((hotel) => [hotel.hotelCode, hotel]));
+    const candidateCodes = [
+      ...new Set(
+        result.assignments.flatMap((assignment) =>
+          assignment.candidates.map((candidate) => candidate.hotelCode),
+        ),
+      ),
+    ];
+    const content = candidateCodes.length
+      ? await this.hotelContentService.ensureHotelContent(
+          candidateCodes,
+          requestId,
+          requestLogger,
+          undefined,
+          true,
+        )
+      : new Map<string, HotelEntity>();
+    const bundleRooms = (bundle: EngineBundle) =>
+      bundle.rateKeys.map(({ rateKey, rooms }) => {
+        const rate = rateByKey.get(rateKey);
+        return {
+          adults: rate?.adults ?? null,
+          children: rate?.children ?? null,
+          roomsNeeded: rooms,
+          roomName: rate?.roomName ?? null,
+          boardName: rate?.boardName ?? null,
+          paymentType: rate?.paymentType ?? null,
+          freeCancellationBefore: rate?.freeCancellationBefore ?? null,
+          ...taxDetails(rate),
+          netPrice: rate?.netPrice ?? null,
+          rateKey,
+        };
+      });
+    const round3 = (value: number) => Math.round(value * 1000) / 1000;
+
+    const assignmentByBooking = new Map(
+      result.assignments.map((assignment) => [assignment.pnrId, assignment]),
+    );
+    const unallocatedReason = new Map(
+      result.unallocated.map((entry) => [entry.pnrId, entry.reason]),
+    );
+    // PNRs with the same preferred room split, in booking order, with the
+    // hotels their placements and fallbacks came from.
+    type SplitGroup = {
+      key: string;
+      plan?: RoomSplitPlan;
+      pnrs: object[];
+      hotels: Map<string, object>;
+      assigned: Map<string, string[]>;
+    };
+    const groups: SplitGroup[] = [];
+    for (const [index, booking] of ordered.entries()) {
+      const plan = plans.get(booking.id);
+      const key = plan ? `rooms:${combinationKey(plan.preferred)}` : "invalid";
+      let group = groups.find((entry) => entry.key === key);
+      if (!group) {
+        group = { key, plan, pnrs: [], hotels: new Map(), assigned: new Map() };
+        groups.push(group);
+      }
+      const pnr = {
+        order: index + 1,
+        bookingId: booking.id,
+        pnr: booking.pnr,
+        travelClass: booking.travelClass,
+        minStars: selection.minStars[booking.travelClass],
+        adults: booking.adults,
+        children: booking.children,
+      };
+      const assignment = assignmentByBooking.get(booking.id);
+      if (!assignment) {
+        group.pnrs.push({
+          ...pnr,
+          recommended: null,
+          reason: plan
+            ? (unallocatedReason.get(booking.id) ?? "No hotel could be recommended")
+            : `Invalid passenger data: ${invalid.get(booking.id) ?? "no room split"}`,
+        });
+        continue;
+      }
+      for (const candidate of assignment.candidates) {
+        if (group.hotels.has(candidate.hotelCode)) continue;
+        const hotel = engineHotels.get(candidate.hotelCode);
+        const detail = content.get(candidate.hotelCode);
+        group.hotels.set(candidate.hotelCode, {
+          rank: group.hotels.size + 1,
+          hotelCode: candidate.hotelCode,
+          hotelName: hotel?.hotelName ?? candidate.hotelCode,
+          stars: hotel?.stars ?? null,
+          address: detail?.address ?? null,
+          distanceKm: hotel?.distanceKm ?? null,
+          phone: detail?.contact?.phones?.[0]?.phoneNumber ?? null,
+          email: detail?.contact?.email ?? null,
+          website: detail?.website ?? null,
+          imageUrl: detail?.imageUrl ?? null,
+          estimatedPrice: candidate.bundle.price,
+          currency: config.currency,
+          payAtProperty: candidate.bundle.fees,
+          score: round3(candidate.score),
+          taxPayableAtHotel: chargesTaxAtHotel(
+            candidate.bundle.rateKeys.map(({ rateKey }) => rateByKey.get(rateKey)),
+          ),
+          rooms: bundleRooms(candidate.bundle),
+        });
+      }
+      const assigned = group.assigned.get(assignment.hotelCode) ?? [];
+      assigned.push(booking.pnr);
+      group.assigned.set(assignment.hotelCode, assigned);
+      group.pnrs.push({
+        ...pnr,
+        recommended: {
+          rank: 1,
+          hotelCode: assignment.hotelCode,
+          hotelName: assignment.hotelName,
+          stars: assignment.stars,
+          distanceKm: assignment.distanceKm,
+          radiusPreference: assignment.ring,
+          radiusKm: assignment.radiusKm,
+          price: assignment.bundle.price,
+          currency: config.currency,
+          payAtProperty: assignment.bundle.fees,
+          score: round3(assignment.score),
+          factors: {
+            cost: round3(assignment.factors.cost),
+            distance: round3(assignment.factors.distance),
+            stars: round3(assignment.factors.stars),
+            capacity: round3(assignment.factors.capacity),
+            noFee: round3(assignment.factors.noFee),
+          },
+          weights: assignment.weights,
+          runnerUp: assignment.runnerUp
+            ? { ...assignment.runnerUp, score: round3(assignment.runnerUp.score) }
+            : null,
+          rooms: bundleRooms(assignment.bundle),
+        },
+      });
+    }
+
+    const splits = groups.map((group) => ({
+      rooms: group.plan?.preferred.map(({ adults, children }) => ({ adults, children })) ?? null,
+      roomSplitOptions: group.plan ?? null,
+      bookedAsOneOrder: false,
+      totalPnrs: group.pnrs.length,
+      pnrs: group.pnrs,
+      totalHotels: group.hotels.size,
+      hotels: [...group.hotels.values()].map((hotel: any) => ({
+        ...hotel,
+        assignedPnrs: group.assigned.get(hotel.hotelCode) ?? [],
+      })),
+    }));
+    const allocated = result.assignments.length;
+    const leftOut = [...searched.dropped, ...mapped.dropped];
+    requestLogger.info("Computed flight allocation preview with the selection engine", {
+      context: this.context,
+      flightId: flight.id,
+      pnrs: ordered.length,
+      allocated,
+      hotels: mapped.hotels.length,
+      radiusPreferencesKm: selection.radiusPreferencesKm,
+    });
+
+    return {
+      cancelledFlightId: flight.id,
+      flightNumber: flight.flightNumber,
+      flightStatus: flight.status,
+      checkInDate: stay.checkIn,
+      checkOutDate: stay.checkOut,
+      departureAirport: flight.departureAirport.iataCode,
+      supplyBufferRatio: config.hotelBooking.supplyBufferRatio,
+      settings: {
+        radiusPreferencesKm: selection.radiusPreferencesKm,
+        minStars: selection.minStars,
+        payAtPropertyMode: selection.payAtPropertyMode,
+        situations,
+      },
+      totalPnrs: ordered.length,
+      allocatedPnrs: allocated,
+      unallocatedPnrs: ordered.length - allocated,
+      allAllocated: allocated === ordered.length,
+      summary: result.summary,
+      warnings: [
+        ...result.warnings,
+        ...leftOutWarnings(leftOut, mapped.skippedRates, config.currency),
+      ],
+      droppedHotels: leftOut,
+      splits,
     };
   }
 
@@ -4095,6 +4654,8 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           flight: run.flight,
           booking,
           stay: run.stay,
+          excludePayAtProperty:
+            run.selection?.payAtPropertyMode === PayAtPropertyMode.EXCLUDE,
           rooms: picks.flatMap((pick) =>
             Array.from({ length: pick.roomsNeeded }, () => ({
               rateKey: pick.rateKey,
@@ -4160,6 +4721,8 @@ export class HotelAllocationService implements OnApplicationBootstrap {
      * the supplier is called (allocation runs reserve for all PNRs up front).
      */
     reserveWallet?: boolean;
+    /** Refuse a rate that has taxes payable at the hotel (the airline's mode is Exclude). */
+    excludePayAtProperty?: boolean;
     paymentData?: unknown;
     platformFeePercentage: number;
     requestId: string;
@@ -4271,17 +4834,20 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           error,
         );
       }
-      // TEMPORARILY DISABLED with the search filter: rates with taxes payable
-      // at the hotel can be booked; the taxes are stored on the booked room.
-      // if (check.taxesAtProperty?.length) {
-      //   const taxes = check.taxesAtProperty
-      //     .map((tax) => `${tax.name} ${tax.amount} ${tax.currencyCode ?? ""}`)
-      //     .join(", ");
-      //   return fail(
-      //     HotelBookingFailureCode.HOTEL_PAYABLE_TAXES,
-      //     `Rate has taxes payable at the hotel (${taxes}); passengers must not pay the hotel`,
-      //   );
-      // }
+      // The airline's pay-at-property mode is Exclude: a rate that turns out
+      // to have a fee at the hotel is not booked (the next candidate is tried).
+      if (
+        input.excludePayAtProperty &&
+        check.taxesAtProperty?.some((tax) => Number(tax.amount) > 0)
+      ) {
+        const taxes = check.taxesAtProperty
+          .map((tax) => `${tax.name} ${tax.amount} ${tax.currencyCode ?? ""}`.trim())
+          .join(", ");
+        return fail(
+          HotelBookingFailureCode.HOTEL_PAYABLE_TAXES,
+          `Rate has taxes payable at the hotel (${taxes}); this airline does not accept pay-at-property fees`,
+        );
+      }
       const orderRooms = check.rooms ?? [
         { adults: check.adults, children: check.children },
       ];
