@@ -13,3 +13,4 @@ export * from "./list-airline-users-query.dto";
 export * from "./admin-airline-response.dto";
 export * from "./admin-airline-list-response.dto";
 export * from "./update-airline-request.dto";
+export * from "./hotel-selection-settings.dto";

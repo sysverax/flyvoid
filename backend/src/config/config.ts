@@ -209,6 +209,14 @@ export const config = {
       10,
     ),
   },
+  // Which engine plans hotels, in the real allocation and the recommendation
+  // (plan-preview) API. "legacy" is the previous planner, kept for one release
+  // as a fallback.
+  hotelSelection: {
+    engine: (process.env.HOTEL_SELECTION_ENGINE === "legacy"
+      ? "legacy"
+      : "v2") as "legacy" | "v2",
+  },
   hotelSearch: {
     defaultRadius: parseInt(process.env.HOTEL_SEARCH_RADIUS ?? "20", 10),
     unit: process.env.HOTEL_SEARCH_RADIUS_UNIT ?? "km",

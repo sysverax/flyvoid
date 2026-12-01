@@ -195,6 +195,12 @@ export class HotelContentService
         stars,
         category,
         address: content.address ?? hotel.address,
+        latitude:
+          hotel.latitude ??
+          (content.latitude != null ? Number(content.latitude) : null),
+        longitude:
+          hotel.longitude ??
+          (content.longitude != null ? Number(content.longitude) : null),
         rates: hotel.rates.map((rate) => ({ ...rate, hotelName, category })),
       };
     });

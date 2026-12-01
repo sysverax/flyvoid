@@ -12,6 +12,12 @@ import {
 import { config } from "../config/config";
 import { CancelledFlightEntity } from "./entities/cancelled-flight.entity";
 import { AirportEntity } from "../airline/entities/airport.entity";
+import { AirlineHotelSelectionSettingsEntity } from "../airline/entities/airline-hotel-selection-settings.entity";
+import {
+  HotelSelectionConfig,
+  HotelSelectionOverrides,
+} from "./hotel-selection/config";
+import { overridesFromRow } from "./hotel-selection/settings-row";
 import { BookingEntity } from "./entities/booking.entity";
 import { BookingImportFailureEntity } from "./entities/booking-import-failure.entity";
 import { normalizePnr } from "./dto/create-booking-request.dto";
@@ -227,6 +233,29 @@ export class CancelledFlightsRepository {
     private readonly importFailureRepo: Repository<BookingImportFailureEntity>,
     private readonly walletHoldRepository: WalletHoldRepository,
   ) {}
+
+  /** The airline's hotel selection settings (overrides of the platform defaults); empty when it has none. */
+  async findHotelSelectionOverrides(
+    airlineId: number,
+  ): Promise<HotelSelectionOverrides> {
+    const row = await this.flightRepo.manager
+      .getRepository(AirlineHotelSelectionSettingsEntity)
+      .findOne({ where: { airlineId } });
+    return row ? overridesFromRow(row) : {};
+  }
+
+  /** Freezes the settings a flight's allocation runs use, once: a flight that already has them keeps them. */
+  async saveAllocationConfig(
+    flightId: number,
+    selection: HotelSelectionConfig,
+  ): Promise<void> {
+    await this.flightRepo.update(
+      { id: flightId, allocationConfig: IsNull() },
+      {
+        allocationConfig: selection as unknown as Record<string, unknown>,
+      } as QueryDeepPartialEntity<CancelledFlightEntity>,
+    );
+  }
 
   // ── CancelledFlight ──────────────────────────────────────────────────────
 

@@ -44,6 +44,35 @@ export const shapeKey = (occupancy: {
   children: number;
 }): string => `${occupancy.adults}_${occupancy.children}`;
 
+/** Like shapeKey, but also tells rooms apart by the ages of their children ("2_1:7"). */
+export const agedShapeKey = (occupancy: RoomOccupancy): string => {
+  const ages = occupancy.childrenAges ?? [];
+  return ages.length > 0
+    ? `${shapeKey(occupancy)}:${[...ages].sort((a, b) => a - b).join("-")}`
+    : shapeKey(occupancy);
+};
+
+/**
+ * Gives the booking's child ages to the rooms of a split, in room order. When
+ * the ages do not add up to the children of the split (bookings made before
+ * ages were recorded) the rooms are returned without ages.
+ */
+export function withChildAges(
+  rooms: RoomOccupancy[],
+  ages: number[] | null | undefined,
+): RoomOccupancy[] {
+  const children = rooms.reduce((sum, room) => sum + room.children, 0);
+  if (!ages || ages.length !== children) {
+    return rooms.map((room) => ({ ...room }));
+  }
+  let next = 0;
+  return rooms.map((room) => {
+    const childrenAges = ages.slice(next, next + room.children);
+    next += room.children;
+    return room.children > 0 ? { ...room, childrenAges } : { ...room };
+  });
+}
+
 /** Order-insensitive key of a room combination ("2_0+2_0+1_0"). */
 export const combinationKey = (rooms: RoomOccupancy[]): string =>
   rooms.map(shapeKey).sort().join("+");

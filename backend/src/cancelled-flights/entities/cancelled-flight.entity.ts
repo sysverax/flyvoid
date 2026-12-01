@@ -164,6 +164,14 @@ export class CancelledFlightEntity {
   })
   platformFeeLockedAt?: Date | null;
 
+  /**
+   * The hotel selection settings this cancellation's allocation runs use
+   * (radius preferences, minimum stars, pay-at-property mode), frozen at its first run
+   * so retries behave like the first run. Null: not frozen yet.
+   */
+  @Column({ name: "allocation_config", type: "jsonb", nullable: true })
+  allocationConfig?: Record<string, unknown> | null;
+
   @Column({
     name: "total_platform_fee",
     type: "decimal",
