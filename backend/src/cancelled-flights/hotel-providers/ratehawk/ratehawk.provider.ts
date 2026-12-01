@@ -24,13 +24,20 @@ import {
   HotelProvider,
   HotelRateCheck,
   HotelStaticContent,
+  RateReplacement,
+  RateReplacementRejectedError,
   RoomOccupancy,
   SUPPLIER_BOOKING_WAIT_MS,
   SupplierSearchOptions,
 } from "../hotel-provider.interface";
 
-/** Everything needed to re-find a search rate at booking time (search_hash is not issued on our contract). */
-interface RatehawkRateKey {
+/**
+ * Everything needed to re-find a search rate at booking time (search_hash is
+ * not issued on our contract). rh2 keys also carry what tells one supplier
+ * offer of a room from another (price, payment, cancellation, hashes), so two
+ * offers of the same room never share a key. rh1 keys (room only) still decode.
+ */
+export interface RatehawkRateKey {
   hid: number;
   checkin: string;
   checkout: string;
@@ -41,7 +48,19 @@ interface RatehawkRateKey {
   roomGroup?: string | null;
   /** Multiroom order: each room's guests in booking order (adults/childrenAges are then totals). */
   rooms?: Array<{ adults: number; childrenAges: number[] }>;
+  /** rh2: the offer's shown net price for the stay (the planned price). */
+  netPrice?: number;
+  currency?: string | null;
+  paymentType?: string | null;
+  freeCancellationBefore?: string | null;
+  /** rh2: ETG hashes of the offer, when the search returned them; only used to re-find it. */
+  matchHash?: string | null;
+  bookHash?: string | null;
+  /** rh2: set only when rows would otherwise share a key (1, 2, ... by price, then supplier order). */
+  seq?: number;
 }
+
+export type DecodedRateKey = RatehawkRateKey & { version: 1 | 2 };
 
 /**
  * Same shape as HotelbedsProvider.bookHotel's input, plus the contact ETG
@@ -149,7 +168,45 @@ class SlidingWindowLimiter {
   }
 }
 
-const RATE_KEY_PREFIX = "rh1.";
+/** Room-only keys from before rh2; decoded for old plans, bookings and manual calls, never written. */
+const RATE_KEY_PREFIX_V1 = "rh1.";
+/** One key per supplier offer. */
+const RATE_KEY_PREFIX = "rh2.";
+
+/**
+ * Gives every rate of one hotel its own rh2 key. Rows whose key fields are
+ * all equal get seq 1, 2, ... in a fixed order (price, then supplier order),
+ * so the same search always produces the same keys, and each row keeps its own
+ * allotment. Returns the keys in input order and how many rows needed a seq.
+ */
+export function assignUniqueRateKeys(
+  keys: RatehawkRateKey[],
+  encode: (key: RatehawkRateKey) => string,
+): { rateKeys: string[]; collisions: number } {
+  const groups = new Map<string, number[]>();
+  keys.forEach((key, index) => {
+    const base = encode(key);
+    const group = groups.get(base) ?? [];
+    group.push(index);
+    groups.set(base, group);
+  });
+  const rateKeys = new Array<string>(keys.length);
+  let collisions = 0;
+  for (const [base, indexes] of groups) {
+    if (indexes.length === 1) {
+      rateKeys[indexes[0]] = base;
+      continue;
+    }
+    collisions += indexes.length;
+    const ordered = [...indexes].sort(
+      (a, b) => (keys[a].netPrice ?? 0) - (keys[b].netPrice ?? 0) || a - b,
+    );
+    ordered.forEach((index, position) => {
+      rateKeys[index] = encode({ ...keys[index], seq: position + 1 });
+    });
+  }
+  return { rateKeys, collisions };
+}
 const CONTENT_API_PREFIX = "content/";
 const PREBOOKED_KEY_PREFIX = "rhpb1.";
 const LANGUAGE = "en";
@@ -634,17 +691,21 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
     }
   }
 
-  decodeRateKey(rateKey: string): RatehawkRateKey {
-    if (!rateKey?.startsWith(RATE_KEY_PREFIX)) {
+  /** Decodes rh2 keys and, read-only, the older room-only rh1 keys. */
+  decodeRateKey(rateKey: string): DecodedRateKey {
+    const version = rateKey?.startsWith(RATE_KEY_PREFIX)
+      ? 2
+      : rateKey?.startsWith(RATE_KEY_PREFIX_V1)
+        ? 1
+        : null;
+    if (!version) {
       throw new BadRequestException("Not a RateHawk rateKey");
     }
     try {
-      return JSON.parse(
-        Buffer.from(
-          rateKey.slice(RATE_KEY_PREFIX.length),
-          "base64url",
-        ).toString("utf-8"),
+      const key = JSON.parse(
+        Buffer.from(rateKey.slice(4), "base64url").toString("utf-8"),
       );
+      return { ...key, version };
     } catch {
       throw new BadRequestException("Malformed RateHawk rateKey");
     }
@@ -731,6 +792,34 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
     );
   }
 
+  /**
+   * Diagnostics: with RATEHAWK_DEBUG_HID set to a hotel id, logs that hotel's
+   * raw search (SERP) response once per search, with which hash fields its
+   * rates carry. Off by default.
+   */
+  private logSearchHashes(hotel: any, hid: number): void {
+    const debugHid = Number(config.hotelProvider.ratehawk.debugHid);
+    if (!debugHid || debugHid !== hid) return;
+    const rates: any[] = hotel?.rates ?? [];
+    const present = (field: string) =>
+      rates.filter((rate) => rate?.[field] != null && rate[field] !== "").length;
+    this.logger.info(
+      `RateHawk raw search response for hotel ${hid}`,
+      this.context,
+      undefined,
+      {
+        hid,
+        rates: rates.length,
+        rateFields: Object.keys(rates[0] ?? {}).filter((key) => key !== "__rooms"),
+        matchHash: present("match_hash"),
+        bookHash: present("book_hash"),
+        searchHash: present("search_hash"),
+        distinctMatchHash: new Set(rates.map((rate) => rate?.match_hash)).size,
+        raw: { ...hotel, rates: rates.map(({ __rooms, ...rate }) => rate) },
+      },
+    );
+  }
+
   private taxComments(payment: any): string | null {
     const taxes = Array.isArray(payment?.tax_data?.taxes)
       ? payment.tax_data.taxes
@@ -791,7 +880,7 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
         const hotelName = this.nameFromSlug(hotel.id, hid);
         const category = this.categoryFor(stars);
 
-        const rates: AvailabilityRoomRate[] = (hotel.rates ?? [])
+        const keyed = (hotel.rates ?? [])
           .map((rate: any) => {
             const rooms: RoomOccupancy[] = rate.__rooms;
             const keyRooms = rooms.map((room) => ({
@@ -805,7 +894,32 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
             );
             if (!payment) return null;
             const policies = payment.cancellation_penalties?.policies ?? [];
-            return {
+            const netPrice = this.netAmounts(payment).shown;
+            const currency = String(
+              payment.show_currency_code ?? payment.currency_code ?? config.currency,
+            );
+            const freeCancellationBefore = payment.cancellation_penalties
+              ?.free_cancellation_before
+              ? String(payment.cancellation_penalties.free_cancellation_before)
+              : null;
+            const key: RatehawkRateKey = {
+              hid,
+              checkin,
+              checkout,
+              adults,
+              childrenAges,
+              roomName: rate.room_name ? String(rate.room_name) : null,
+              meal: rate.meal ? String(rate.meal) : null,
+              roomGroup: this.roomGroupSignature(rate.rg_ext),
+              ...(rooms.length > 1 ? { rooms: keyRooms } : {}),
+              netPrice,
+              currency,
+              paymentType: payment.type ? String(payment.type) : null,
+              freeCancellationBefore,
+              matchHash: rate.match_hash ? String(rate.match_hash) : null,
+              bookHash: rate.book_hash ? String(rate.book_hash) : null,
+            };
+            const normalized = {
               hotelCode,
               hotelName,
               category,
@@ -815,25 +929,14 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
               roomName: String(rate.room_name ?? "Unknown Room"),
               boardCode: rate.meal ? String(rate.meal) : null,
               boardName: this.mealName(rate.meal),
-              rateKey: this.encodeRateKey({
-                hid,
-                checkin,
-                checkout,
-                adults,
-                childrenAges,
-                roomName: rate.room_name ? String(rate.room_name) : null,
-                meal: rate.meal ? String(rate.meal) : null,
-                roomGroup: this.roomGroupSignature(rate.rg_ext),
-                ...(rooms.length > 1 ? { rooms: keyRooms } : {}),
-              }),
+              // Set below, once every rate of the hotel is known.
+              rateKey: "",
               // ETG rates always need a hotelpage + prebook before booking.
               rateType: "RECHECK",
               // Calculations use the show net; the charge net is our cost (buyingPrice).
-              netPrice: this.netAmounts(payment).shown,
+              netPrice,
               buyingPrice: this.netAmounts(payment).charged,
-              currency: String(
-                payment.show_currency_code ?? payment.currency_code ?? config.currency,
-              ),
+              currency,
               allotment:
                 rate.allotment !== undefined && rate.allotment !== null
                   ? Number(rate.allotment)
@@ -861,20 +964,42 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
                 : null,
               taxesIncluded: this.taxesWhere(payment, true),
               taxesAtProperty: this.taxesAtProperty(payment),
-              freeCancellationBefore: payment.cancellation_penalties
-                ?.free_cancellation_before
-                ? String(payment.cancellation_penalties.free_cancellation_before)
-                : null,
+              freeCancellationBefore,
               features: (Array.isArray(rate.amenities_data)
                 ? rate.amenities_data
                 : []
               ).map((amenity: unknown) => this.humanize(String(amenity))),
             } satisfies AvailabilityRoomRate;
+            return { key, rate: normalized };
           })
           .filter(
-            (rate: AvailabilityRoomRate | null): rate is AvailabilityRoomRate =>
-              !!rate,
+            (
+              entry: { key: RatehawkRateKey; rate: AvailabilityRoomRate } | null,
+            ): entry is { key: RatehawkRateKey; rate: AvailabilityRoomRate } =>
+              !!entry,
           );
+
+        this.logSearchHashes(hotel, hid);
+        // One key per offer: two offers of the same room must never share a
+        // key (stock, prices and bookings are all looked up by it).
+        const { rateKeys, collisions } = assignUniqueRateKeys(
+          keyed.map((entry: { key: RatehawkRateKey }) => entry.key),
+          (key) => this.encodeRateKey(key),
+        );
+        if (collisions > 0) {
+          this.logger.error(
+            `RateHawk hotel ${hid}: ${collisions} rate(s) had identical rate keys; kept all of them with a sequence number`,
+            this.context,
+            undefined,
+            { hid, collisions },
+          );
+        }
+        const rates: AvailabilityRoomRate[] = keyed.map(
+          (entry: { rate: AvailabilityRoomRate }, index: number) => ({
+            ...entry.rate,
+            rateKey: rateKeys[index],
+          }),
+        );
 
         return {
           hotelCode,
@@ -1476,7 +1601,117 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
     );
   }
 
-  /** Re-prices a search rate: hotelpage (by hotel id) -> same room and meal -> prebook. */
+  /** Shown net price of a raw ETG rate, from its chosen payment type. */
+  private rawShownPrice(rate: any): number {
+    return this.netAmounts(this.pickPaymentType(rate?.payment_options?.payment_types))
+      .shown;
+  }
+
+  /** The rh2 key a raw hotelpage/prebook rate would get (for replacement records). */
+  private keyForRawRate(key: RatehawkRateKey, rate: any): string {
+    const payment = this.pickPaymentType(rate?.payment_options?.payment_types);
+    return this.encodeRateKey({
+      hid: key.hid,
+      checkin: key.checkin,
+      checkout: key.checkout,
+      adults: key.adults,
+      childrenAges: key.childrenAges,
+      roomName: rate?.room_name ? String(rate.room_name) : null,
+      meal: rate?.meal ? String(rate.meal) : null,
+      roomGroup: this.roomGroupSignature(rate?.rg_ext),
+      ...(key.rooms ? { rooms: key.rooms } : {}),
+      netPrice: this.netAmounts(payment).shown,
+      currency: payment
+        ? String(payment.show_currency_code ?? payment.currency_code ?? config.currency)
+        : null,
+      paymentType: payment?.type ? String(payment.type) : null,
+      freeCancellationBefore: payment?.cancellation_penalties?.free_cancellation_before
+        ? String(payment.cancellation_penalties.free_cancellation_before)
+        : null,
+      matchHash: rate?.match_hash ? String(rate.match_hash) : null,
+      bookHash: null,
+    });
+  }
+
+  /**
+   * rh2 keys: finds the planned offer itself on the hotelpage, by match_hash
+   * when the search gave one, else by room group + meal + payment type +
+   * cancellation + price. When it is gone, the cheapest rate of the same room
+   * (room group, else room name, and meal) is a replacement, accepted only up
+   * to RATE_REMATCH_MAX_INCREASE_PCT above the planned price. Hashes are only
+   * used to re-find the offer, never stored as the booking credential.
+   */
+  private matchPlannedOffer(
+    key: DecodedRateKey,
+    rateKey: string,
+    bookable: any[],
+  ): { hpRate: any; matchedBy: string; replacement?: RateReplacement } {
+    const plannedPrice = Number(key.netPrice);
+    const sameMeal = (rate: any) =>
+      (rate.meal ? String(rate.meal) : null) === (key.meal ?? null);
+    const sameRoom = (rate: any) =>
+      key.roomGroup
+        ? this.roomGroupSignature(rate.rg_ext) === key.roomGroup
+        : String(rate.room_name ?? "") === (key.roomName ?? "");
+    const freeCancel = (rate: any) =>
+      this.pickPaymentType(rate.payment_options?.payment_types)
+        ?.cancellation_penalties?.free_cancellation_before ?? null;
+    const paymentType = (rate: any) =>
+      this.pickPaymentType(rate.payment_options?.payment_types)?.type ?? null;
+
+    const byMatchHash = key.matchHash
+      ? bookable.find((rate) => rate.match_hash === key.matchHash)
+      : undefined;
+    if (byMatchHash) return { hpRate: byMatchHash, matchedBy: "match_hash" };
+    const exact = bookable.find(
+      (rate) =>
+        sameRoom(rate) &&
+        sameMeal(rate) &&
+        paymentType(rate) === (key.paymentType ?? null) &&
+        (freeCancel(rate) ? String(freeCancel(rate)) : null) ===
+          (key.freeCancellationBefore ?? null) &&
+        Math.abs(this.rawShownPrice(rate) - plannedPrice) < 0.005,
+    );
+    if (exact) return { hpRate: exact, matchedBy: "offer_attributes" };
+
+    // bookable is sorted cheapest first.
+    const sameRoomRate = bookable.find((rate) => sameRoom(rate) && sameMeal(rate));
+    const limit =
+      plannedPrice * (1 + config.hotelBooking.rateRematchMaxIncreasePct / 100);
+    if (!sameRoomRate) {
+      throw new RateReplacementRejectedError(
+        "The planned RateHawk offer is gone and the hotel has no other rate for that room and meal",
+        {
+          plannedRateKey: rateKey,
+          plannedPrice,
+          bookedRateKey: null,
+          bookedPrice: null,
+          currency: key.currency ?? null,
+          matchedBy: "none",
+          reason: "offer_gone",
+        },
+      );
+    }
+    const price = this.rawShownPrice(sameRoomRate);
+    const replacement: RateReplacement = {
+      plannedRateKey: rateKey,
+      plannedPrice,
+      bookedRateKey: this.keyForRawRate(key, sameRoomRate),
+      bookedPrice: price,
+      currency: key.currency ?? null,
+      matchedBy: key.roomGroup ? "room_group_and_meal" : "room_name_and_meal",
+      reason: "rematched_within_tolerance",
+    };
+    if (price > limit + 0.005) {
+      throw new RateReplacementRejectedError(
+        `The planned RateHawk offer is gone; the same room now costs ${price} (planned ${plannedPrice}, at most ${config.hotelBooking.rateRematchMaxIncreasePct}% more allowed)`,
+        { ...replacement, bookedRateKey: null, reason: "above_tolerance" },
+      );
+    }
+    return { hpRate: sameRoomRate, matchedBy: replacement.matchedBy, replacement };
+  }
+
+  /** Re-prices a search rate: hotelpage (by hotel id) -> the planned offer -> prebook. */
   private async prebookRate(
     rateKey: string,
     log: RhLogger,
@@ -1522,35 +1757,62 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
           this.netAmounts(this.pickPaymentType(b.payment_options?.payment_types))
             .shown,
       );
-    const sameMeal = (rate: any) =>
-      (rate.meal ? String(rate.meal) : null) === (key.meal ?? null);
-    const byRoomGroup = key.roomGroup
-      ? bookable.find(
-          (rate: any) =>
-            this.roomGroupSignature(rate.rg_ext) === key.roomGroup &&
-            sameMeal(rate),
-        )
-      : undefined;
-    const byRoomName = byRoomGroup
-      ? undefined
-      : key.roomName
+    let hpRate: any;
+    let matchedBy: string;
+    let replacement: RateReplacement | undefined;
+    if (key.version === 2) {
+      try {
+        ({ hpRate, matchedBy, replacement } = this.matchPlannedOffer(
+          key,
+          rateKey,
+          bookable,
+        ));
+      } catch (error) {
+        if (error instanceof RateReplacementRejectedError) {
+          log.warn("RateHawk planned offer could not be booked as planned", {
+            context: this.context,
+            hid: key.hid,
+            ...error.replacement,
+            bookableRates: bookable.length,
+          });
+        }
+        throw error;
+      }
+    } else {
+      // rh1 (room-only) keys: the matching used before rh2, unchanged.
+      const sameMeal = (rate: any) =>
+        (rate.meal ? String(rate.meal) : null) === (key.meal ?? null);
+      const byRoomGroup = key.roomGroup
         ? bookable.find(
             (rate: any) =>
-              String(rate.room_name ?? "") === key.roomName && sameMeal(rate),
+              this.roomGroupSignature(rate.rg_ext) === key.roomGroup &&
+              sameMeal(rate),
           )
         : undefined;
-    const hpRate = byRoomGroup ?? byRoomName ?? bookable[0];
-    log.info("Selected RateHawk hotelpage rate", {
-      context: this.context,
-      hid: key.hid,
-      matchedBy: byRoomGroup
+      const byRoomName = byRoomGroup
+        ? undefined
+        : key.roomName
+          ? bookable.find(
+              (rate: any) =>
+                String(rate.room_name ?? "") === key.roomName && sameMeal(rate),
+            )
+          : undefined;
+      hpRate = byRoomGroup ?? byRoomName ?? bookable[0];
+      matchedBy = byRoomGroup
         ? "room_group_and_meal"
         : byRoomName
           ? "room_name_and_meal"
           : hpRate
             ? "cheapest_deposit_rate"
-            : "none",
+            : "none";
+    }
+    log.info("Selected RateHawk hotelpage rate", {
+      context: this.context,
+      hid: key.hid,
+      keyVersion: key.version,
+      matchedBy,
       bookableRates: bookable.length,
+      ...(replacement ? { replacement } : {}),
     });
     if (!hpRate?.book_hash) {
       throw new ConflictException(
@@ -1567,6 +1829,45 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
       throw new ConflictException("RateHawk prebook returned no bookable rate");
     }
 
+    // Prebook can re-price too: the same limit applies to the final price.
+    if (key.version === 2 && Number.isFinite(Number(key.netPrice))) {
+      const plannedPrice = Number(key.netPrice);
+      const finalPrice = this.rawShownPrice(rate);
+      const limit =
+        plannedPrice * (1 + config.hotelBooking.rateRematchMaxIncreasePct / 100);
+      if (finalPrice > limit + 0.005) {
+        const refused: RateReplacement = {
+          plannedRateKey: rateKey,
+          plannedPrice,
+          bookedRateKey: null,
+          bookedPrice: finalPrice,
+          currency: key.currency ?? null,
+          matchedBy: `${matchedBy}+prebook`,
+          reason: "above_tolerance",
+        };
+        log.warn("RateHawk prebook price is above the allowed increase", {
+          context: this.context,
+          hid: key.hid,
+          ...refused,
+        });
+        throw new RateReplacementRejectedError(
+          `RateHawk prebook re-priced the offer to ${finalPrice} (planned ${plannedPrice}, at most ${config.hotelBooking.rateRematchMaxIncreasePct}% more allowed)`,
+          refused,
+        );
+      }
+      if (Math.abs(finalPrice - plannedPrice) >= 0.005) {
+        replacement = {
+          plannedRateKey: rateKey,
+          plannedPrice,
+          bookedRateKey: replacement?.bookedRateKey ?? this.keyForRawRate(key, rate),
+          bookedPrice: finalPrice,
+          currency: key.currency ?? null,
+          matchedBy: replacement ? replacement.matchedBy : `${matchedBy}+prebook`,
+          reason: "rematched_within_tolerance",
+        };
+      }
+    }
+
     return {
       key,
       rate,
@@ -1574,6 +1875,7 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
       hotelSlug: hpHotel?.id,
       priceChanged: !!prebook.changes?.price_changed,
       payment: this.pickPaymentType(rate.payment_options?.payment_types),
+      replacement,
     };
   }
 
@@ -1593,7 +1895,7 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
         this.context,
         requestId,
       );
-      const { key, rate, priceChanged, payment, bookHash, hotelSlug } =
+      const { key, rate, priceChanged, payment, bookHash, hotelSlug, replacement } =
         await this.prebookRate(rateKey, log, this.residencyFor(options));
 
       this.logger.info(
@@ -1628,6 +1930,7 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
         taxesAtProperty: this.taxesAtProperty(payment),
         priceChanged,
         bookingKey: this.encodePrebookedKey({ key, bookHash, payment }),
+        ...(replacement ? { replacement } : {}),
         ...(key.rooms && key.rooms.length > 1
           ? {
               rooms: key.rooms.map((room) => ({
@@ -1646,7 +1949,8 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
       );
       if (
         error instanceof ConflictException ||
-        error instanceof BadRequestException
+        error instanceof BadRequestException ||
+        error instanceof RateReplacementRejectedError
       ) {
         throw error;
       }
@@ -1901,7 +2205,8 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
       }
       if (
         error instanceof ConflictException ||
-        error instanceof BadRequestException
+        error instanceof BadRequestException ||
+        error instanceof RateReplacementRejectedError
       ) {
         throw error;
       }

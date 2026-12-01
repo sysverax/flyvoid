@@ -74,6 +74,10 @@ export enum HotelBookingFailureCode {
   NO_FINAL_STATUS = "no_final_status",
   GROUP_BOOKING_RESTRICTED = "group_booking_restricted",
   HOTEL_PAYABLE_TAXES = "hotel_payable_taxes",
+  /** The planned offer is gone and the same room costs more than the allowed increase. */
+  RATE_PRICE_ABOVE_TOLERANCE = "rate_price_above_tolerance",
+  /** The planned offer is gone and the hotel has no other rate for that room. */
+  RATE_OFFER_GONE = "rate_offer_gone",
   INSUFFICIENT_WALLET_BALANCE = "insufficient_wallet_balance",
   WALLET_RESERVE_FAILED = "wallet_reserve_failed",
 }

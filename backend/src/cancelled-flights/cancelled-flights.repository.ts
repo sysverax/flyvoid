@@ -30,6 +30,7 @@ import {
 } from "./entities/enums";
 import { HotelBookingEntity } from "./entities/hotel-booking.entity";
 import { HotelBookingRoomEntity } from "./entities/hotel-booking-room.entity";
+import { HotelRateReplacementEntity } from "./entities/hotel-rate-replacement.entity";
 import { HotelEntity } from "./entities/hotel.entity";
 import { ProviderEntity } from "./entities/provider.entity";
 import { SupplierWebhookTokenEntity } from "./entities/supplier-webhook-token.entity";
@@ -55,7 +56,10 @@ import {
 } from "../finance/repositories/wallet-hold.repository";
 import { retryOnLockConflict } from "../common/utils/lock-retry.util";
 import type { PnrBookingStatus } from "./dto/hotel-allocations.dto";
-import type { HotelStaticContent } from "./hotel-providers/hotel-provider.interface";
+import type {
+  HotelStaticContent,
+  RateReplacement,
+} from "./hotel-providers/hotel-provider.interface";
 
 /** A planned candidate hotel with its hotel details resolved. */
 export type HotelCandidate = HotelAllocationOptionEntity & {
@@ -1723,6 +1727,65 @@ export class CancelledFlightsRepository {
       })
       .getRawMany<{ bookingId: number }>();
     return new Set(rows.map((row) => Number(row.bookingId)));
+  }
+
+  /**
+   * PNRs of the flight whose saved plan still uses room-only rh1 rate keys:
+   * they share keys between offers, so these plans are made again.
+   */
+  async findBookingIdsWithLegacyRateKeys(
+    cancelledFlightId: number,
+  ): Promise<Set<number>> {
+    const rows = await this.bookingRepo
+      .createQueryBuilder("pnr")
+      .select("DISTINCT pnr.id", "bookingId")
+      .innerJoin(
+        HotelAllocationOptionEntity,
+        "option",
+        "option.bookingId = pnr.id AND option.planId = pnr.planId",
+      )
+      .where("pnr.cancelledFlightId = :cancelledFlightId", { cancelledFlightId })
+      .andWhere("option.rooms::text LIKE :legacy", { legacy: '%"rh1.%' })
+      .getRawMany<{ bookingId: number }>();
+    return new Set(rows.map((row) => Number(row.bookingId)));
+  }
+
+  /** Records a planned offer that was re-matched or refused at booking time. */
+  async saveRateReplacement(
+    entry: {
+      cancelledFlightId: number;
+      bookingId: number;
+      pnr: string;
+      hotelBookingId: number | null;
+      hotelCode: string | null;
+      replacement: RateReplacement;
+    },
+    requestLogger: Logger,
+  ): Promise<void> {
+    const { replacement } = entry;
+    try {
+      await this.flightRepo.manager.getRepository(HotelRateReplacementEntity).insert({
+        cancelledFlightId: entry.cancelledFlightId,
+        bookingId: entry.bookingId,
+        pnr: entry.pnr,
+        hotelBookingId: entry.hotelBookingId,
+        hotelCode: entry.hotelCode,
+        plannedRateKey: replacement.plannedRateKey,
+        plannedPrice: replacement.plannedPrice,
+        bookedRateKey: replacement.bookedRateKey,
+        bookedPrice: replacement.bookedPrice,
+        currency: replacement.currency,
+        matchedBy: replacement.matchedBy,
+        reason: replacement.reason,
+      });
+    } catch (error: any) {
+      // The booking itself goes on; the replacement is also in the logs.
+      requestLogger.error("Could not save the rate replacement record", {
+        context: "CancelledFlightsRepository",
+        bookingId: entry.bookingId,
+        error: error?.message,
+      });
+    }
   }
 
   async savePnrPlans(

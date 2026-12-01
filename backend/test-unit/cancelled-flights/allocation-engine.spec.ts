@@ -118,6 +118,8 @@ function setup(
   const flight = options.flight ?? newFlight();
   const repository = {
     findFreshPlanBookingIds: jest.fn(async () => new Set<number>()),
+    findBookingIdsWithLegacyRateKeys: jest.fn(async () => new Set<number>()),
+    saveRateReplacement: jest.fn(async () => undefined),
     savePnrPlans: jest.fn(async (..._args: any[]) => undefined),
     markPnrFailed: jest.fn(async (..._args: any[]) => true),
     findHotelSelectionOverrides: jest.fn(async (..._args: any[]) => options.overrides ?? {}),
