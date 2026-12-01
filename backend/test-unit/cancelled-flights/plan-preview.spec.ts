@@ -8,6 +8,9 @@ import { HotelContentService } from "../../src/cancelled-flights/hotel-content.s
 import { PlanPreviewHotelsRequestDto } from "../../src/cancelled-flights/dto/plan-preview-request.dto";
 import { config } from "../../src/config/config";
 
+// These tests cover the previous planner; the recommendation now defaults to the selection engine.
+(config.hotelSelection as any).engine = "legacy";
+
 const logger = createLogger({
   transports: [new transports.Console({ silent: true })],
 });

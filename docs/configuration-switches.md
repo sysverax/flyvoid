@@ -17,6 +17,7 @@ controls, and which ones must match across apps.
 | [`DROPDOWN_LIMIT`](#dropdown_limit) | `10` | airline portal | – |
 | [`PLATFORM_FEE_PERCENT`](#platform_fee_percent) | `10` | airline portal | ⚠️ should match the backend fee (see below) |
 | [`MAX_CHILD_AGE`](#max_child_age) | `12` | backend, airline portal | ✅ both |
+| [`HOTEL_SELECTION_ENGINE`](#hotel_selection_engine) | `v2` | backend environment | – |
 
 Files:
 
@@ -140,6 +141,22 @@ Each child on a booking needs one age, checked by the booking form, the API
 
 Change both together; the CSV format page (`docs/bookings-csv-import.md`)
 quotes the range too.
+
+---
+
+## `HOTEL_SELECTION_ENGINE`
+
+**Which planner chooses hotels**: the real allocation run (`POST /:id/hotel-allocations`)
+and the recommendation (`GET /plan-preview/recommendation` and its async job). Backend environment variable, read in
+`backend/src/config/config.ts` as `config.hotelSelection.engine`.
+
+| Value | Effect |
+|---|---|
+| `v2` (default) | the hotel selection algorithm: airline radius preferences, minimum stars per cabin, pay-at-property mode, scored room by room; all rooms of a PNR in one hotel |
+| `legacy` | the previous planner (stars first, then price). Kept for one release as a fallback, then removed |
+
+The recommendation and the real run use the same engine, so they agree. A flight
+keeps the settings it first allocated with (`cancelled_flights.allocation_config`).
 
 ---
 

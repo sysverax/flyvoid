@@ -4,6 +4,9 @@ import { HotelAllocationService } from "../../src/cancelled-flights/hotel-alloca
 import { TravelClass } from "../../src/cancelled-flights/entities/enums";
 import { config } from "../../src/config/config";
 
+// These tests cover the previous planner; the recommendation now defaults to the selection engine.
+(config.hotelSelection as any).engine = "legacy";
+
 /**
  * The plan-preview test APIs must give what a real allocation run gives.
  * Both sides run the real code here; only the supplier search, the

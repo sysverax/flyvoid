@@ -189,7 +189,7 @@ export class RatehawkProvider implements HotelProvider, OnModuleInit {
   private readonly bookingFinishTimeoutMs = 120000;
   private readonly bookingFormTimeoutMs = 60000;
   private readonly bookingStatusPollMs = 2500;
-  private readonly geoHotelsLimit = 100;
+  private readonly geoHotelsLimit = 1000;
   private readonly bookingStatusTimeoutMs = SUPPLIER_BOOKING_WAIT_MS;
   private static readonly RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
   private static readonly RETRYABLE_ERRORS = new Set([
