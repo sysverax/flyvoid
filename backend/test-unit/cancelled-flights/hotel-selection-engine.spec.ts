@@ -591,3 +591,31 @@ describe("hotel selection engine", () => {
     });
   });
 });
+
+describe("two supplier offers of the same room (117 x 5, 187 x 1) with their own keys", () => {
+  const westin = () =>
+    hotel("W", 4, 3.6, [rate("rh2.w-117", 117, 5), rate("rh2.w-187", 187, 1)]);
+
+  it("books the five rooms at 117 first, then the one at 187", () => {
+    const result = run([westin()], pnrs(6));
+    expect(result.assignments.map((a) => [a.bundle.rooms[0].rateKey, a.bundle.price])).toEqual([
+      ...Array(5).fill(["rh2.w-117", 117]),
+      ["rh2.w-187", 187],
+    ]);
+  });
+
+  it("counts both offers' rooms as stock (6), and only the 5 within 1.5 x 117 as capacity", () => {
+    const result = run([westin()], pnrs(7));
+    // 6 placed, the 7th has no room left.
+    expect(result.assignments).toHaveLength(6);
+    expect(result.unallocated).toHaveLength(1);
+    // 187 > 175.5 (1.5 x 117): capacity counts 5 rooms, min(5, 7) / 7.
+    expect(result.rankings[0].hotels[0].factors.capacity).toBeCloseTo(5 / 7, 10);
+  });
+
+  it("with only the 117 rate inside the band, capacity is min(rooms, PNRs left) / PNRs left", () => {
+    const result = run([hotel("W", 4, 3.6, [rate("a", 117, 5), rate("b", 150, 1)])], pnrs(6));
+    // 150 <= 175.5: both offers count, 6 rooms for 6 PNRs.
+    expect(result.rankings[0].hotels[0].factors.capacity).toBe(1);
+  });
+});
