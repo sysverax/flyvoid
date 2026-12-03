@@ -102,6 +102,8 @@ const pnr = (id: number, travelClass: TravelClass) =>
 function newService() {
   const repository = {
     findFreshPlanBookingIds: jest.fn(async () => new Set<number>()),
+    findBookingIdsWithLegacyRateKeys: jest.fn(async () => new Set<number>()),
+    saveRateReplacement: jest.fn(async () => undefined),
     savePnrPlans: jest.fn(async (..._args: any[]) => undefined),
     markPnrFailed: jest.fn(async (..._args: any[]) => true),
     findFlightWithRelations: jest.fn(async (..._args: any[]) => flight),

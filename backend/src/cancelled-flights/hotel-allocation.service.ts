@@ -4,6 +4,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   OnApplicationBootstrap,
   ServiceUnavailableException,
@@ -44,6 +45,7 @@ import {
   HotelBookingResult,
   HotelContentDetails,
   HotelGroupBookingRestrictedError,
+  RateReplacementRejectedError,
   HotelProvider,
   HotelRateCheck,
   RoomOccupancy,
@@ -96,9 +98,11 @@ import {
 } from "./hotel-selection/config";
 import { EngineBundle, runHotelSelection } from "./hotel-selection/engine";
 import {
+  findPlanPriceMismatches,
   leftOutWarnings,
   mergeHotels,
   multiRoomCombinations,
+  PlanPriceMismatchError,
   roomPlanOf,
   toEngineHotels,
   toPlannedCandidates,
@@ -2843,10 +2847,17 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       flight.id,
       config.hotelBooking.bookingPlanTtlMs,
     );
+    // Plans with room-only rh1 keys share one key between several offers of a
+    // room (stock and price mix up): plan those PNRs again.
+    const legacyKeys =
+      await this.cancelledFlightsRepository.findBookingIdsWithLegacyRateKeys(
+        flight.id,
+      );
     const rowByBooking = new Map(rows.map((row) => [row.bookingId, row]));
     const needsPlan = pending.filter(
       (booking) =>
         !fresh.has(booking.id) ||
+        legacyKeys.has(booking.id) ||
         rowByBooking.get(booking.id)?.status === HotelAllocationStatus.FAILED,
     );
     requestLogger.info("Resolved PNRs that need a new booking plan", {
@@ -2855,6 +2866,9 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       pending: pending.length,
       reusingPlan: pending.length - needsPlan.length,
       needsPlan: needsPlan.length,
+      replannedForLegacyRateKeys: pending.filter((booking) =>
+        legacyKeys.has(booking.id),
+      ).length,
     });
     if (needsPlan.length === 0) {
       return;
@@ -3533,6 +3547,14 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       }
     }
     const mapped = toEngineHotels(searched.hotels, airportPoint, config.currency);
+    if (mapped.duplicateRateKeys.length > 0) {
+      requestLogger.error("Supplier rates with a repeated rate key were left out", {
+        context: this.context,
+        flightId: flight.id,
+        count: mapped.duplicateRateKeys.length,
+        hotels: [...new Set(mapped.duplicateRateKeys.map((entry) => entry.hotelCode))],
+      });
+    }
     const nights = daysBetween(stay.checkIn, stay.checkOut);
     const situations = detectFlightSituations({
       now: new Date(),
@@ -3561,6 +3583,18 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       fallbackSupplyRatio: config.hotelBooking.supplyBufferRatio,
       situations,
     });
+    // Safety check: each placement's price must be exactly its rates' price;
+    // otherwise the plan would book other rooms than it priced. Recommendation
+    // and allocation both stop here, so they cannot disagree.
+    const mismatch = findPlanPriceMismatches(result.assignments, searched.hotels);
+    if (mismatch) {
+      requestLogger.error("Hotel selection plan price mismatch", {
+        context: this.context,
+        flightId: flight.id,
+        mismatches: mismatch.mismatches,
+      });
+      throw mismatch;
+    }
     return { plans, invalid, searched, mapped, situations, result };
   }
 
@@ -3670,6 +3704,9 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       if (error instanceof HotelSearchFailedError) {
         throw new ServiceUnavailableException(error.message);
       }
+      if (error instanceof PlanPriceMismatchError) {
+        throw new InternalServerErrorException(error.message);
+      }
       throw error;
     }
     const { plans, invalid, searched, mapped, situations, result } = selected;
@@ -3697,7 +3734,7 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           true,
         )
       : new Map<string, HotelEntity>();
-    const bundleRooms = (bundle: EngineBundle) =>
+    const bundleRooms = (bundle: Pick<EngineBundle, "rateKeys">) =>
       bundle.rateKeys.map(({ rateKey, rooms }) => {
         const rate = rateByKey.get(rateKey);
         return {
@@ -3729,6 +3766,8 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       pnrs: object[];
       hotels: Map<string, object>;
       assigned: Map<string, string[]>;
+      /** Rooms booked per hotel across its assigned PNRs, by rate key. */
+      booked: Map<string, Map<string, number>>;
     };
     const groups: SplitGroup[] = [];
     for (const [index, booking] of ordered.entries()) {
@@ -3736,7 +3775,14 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       const key = plan ? `rooms:${combinationKey(plan.preferred)}` : "invalid";
       let group = groups.find((entry) => entry.key === key);
       if (!group) {
-        group = { key, plan, pnrs: [], hotels: new Map(), assigned: new Map() };
+        group = {
+          key,
+          plan,
+          pnrs: [],
+          hotels: new Map(),
+          assigned: new Map(),
+          booked: new Map(),
+        };
         groups.push(group);
       }
       const pnr = {
@@ -3787,6 +3833,11 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       const assigned = group.assigned.get(assignment.hotelCode) ?? [];
       assigned.push(booking.pnr);
       group.assigned.set(assignment.hotelCode, assigned);
+      const booked = group.booked.get(assignment.hotelCode) ?? new Map<string, number>();
+      for (const { rateKey, rooms } of assignment.bundle.rateKeys) {
+        booked.set(rateKey, (booked.get(rateKey) ?? 0) + rooms);
+      }
+      group.booked.set(assignment.hotelCode, booked);
       group.pnrs.push({
         ...pnr,
         recommended: {
@@ -3806,7 +3857,10 @@ export class HotelAllocationService implements OnApplicationBootstrap {
             distance: round3(assignment.factors.distance),
             stars: round3(assignment.factors.stars),
             capacity: round3(assignment.factors.capacity),
-            noFee: round3(assignment.factors.noFee),
+            noFee:
+              assignment.factors.noFee === null
+                ? null
+                : round3(assignment.factors.noFee),
           },
           weights: assignment.weights,
           runnerUp: assignment.runnerUp
@@ -3824,10 +3878,20 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       totalPnrs: group.pnrs.length,
       pnrs: group.pnrs,
       totalHotels: group.hotels.size,
-      hotels: [...group.hotels.values()].map((hotel: any) => ({
-        ...hotel,
-        assignedPnrs: group.assigned.get(hotel.hotelCode) ?? [],
-      })),
+      hotels: [...group.hotels.values()].map((hotel: any) => {
+        const booked = group.booked.get(hotel.hotelCode);
+        return {
+          ...hotel,
+          assignedPnrs: group.assigned.get(hotel.hotelCode) ?? [],
+          // Every room booked here across its PNRs; a fallback-only hotel
+          // keeps the rooms it would book for one PNR.
+          rooms: booked
+            ? bundleRooms({
+                rateKeys: [...booked].map(([rateKey, rooms]) => ({ rateKey, rooms })),
+              })
+            : hotel.rooms,
+        };
+      }),
     }));
     const allocated = result.assignments.length;
     const leftOut = [...searched.dropped, ...mapped.dropped];
@@ -3861,7 +3925,12 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       summary: result.summary,
       warnings: [
         ...result.warnings,
-        ...leftOutWarnings(leftOut, mapped.skippedRates, config.currency),
+        ...leftOutWarnings(
+          leftOut,
+          mapped.skippedRates,
+          config.currency,
+          mapped.duplicateRateKeys.length,
+        ),
       ],
       droppedHotels: leftOut,
       splits,
@@ -4596,6 +4665,7 @@ export class HotelAllocationService implements OnApplicationBootstrap {
       run.maxNewAttemptsPerPnr !== undefined
         ? definiteFailures.length + run.maxNewAttemptsPerPnr
         : Math.max(1, config.hotelBooking.maxAttemptsPerBooking);
+    const skippedHotels = new Set<string>();
     let failures = definiteFailures.length;
     let lastFailure: string | null =
       definiteFailures[definiteFailures.length - 1]?.failureReason ?? null;
@@ -4617,7 +4687,10 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           claim: LedgerClaim;
         } | null = null;
         for (const candidate of candidates) {
-          if (planning.restrictedHotels.has(candidate.hotelCode)) {
+          if (
+            planning.restrictedHotels.has(candidate.hotelCode) ||
+            skippedHotels.has(candidate.hotelCode)
+          ) {
             continue;
           }
           const picks = selectCandidateRates(
@@ -4685,6 +4758,11 @@ export class HotelAllocationService implements OnApplicationBootstrap {
         }
         if (outcome.error instanceof HotelGroupBookingRestrictedError) {
           planning.restrictedHotels.add(candidate.hotelCode);
+        }
+        // Planned offer gone or above the allowed increase: no other rate of
+        // this hotel is tried for this PNR; the next candidate hotel is.
+        if (outcome.error instanceof RateReplacementRejectedError) {
+          skippedHotels.add(candidate.hotelCode);
         }
         for (const pick of picks) {
           excludedRateKeys.add(pick.rateKey);
@@ -4828,10 +4906,53 @@ export class HotelAllocationService implements OnApplicationBootstrap {
           residency: booking.residency,
         });
       } catch (error: any) {
+        if (error instanceof RateReplacementRejectedError) {
+          // The planned offer is gone, or only dearer than allowed: recorded,
+          // and the booking loop moves on to the next candidate hotel.
+          await this.cancelledFlightsRepository.saveRateReplacement(
+            {
+              cancelledFlightId: flight.id,
+              bookingId: booking.id,
+              pnr: booking.pnr,
+              hotelBookingId: attemptId,
+              hotelCode: input.hotel?.hotelCode ?? null,
+              replacement: error.replacement,
+            },
+            requestLogger,
+          );
+          return fail(
+            error.replacement.reason === "offer_gone"
+              ? HotelBookingFailureCode.RATE_OFFER_GONE
+              : HotelBookingFailureCode.RATE_PRICE_ABOVE_TOLERANCE,
+            error.message,
+            error,
+          );
+        }
         return fail(
           HotelBookingFailureCode.RATE_CHECK_FAILED,
           `Rate check failed: ${error?.message ?? error}`,
           error,
+        );
+      }
+      if (check.replacement) {
+        requestLogger.warn("Booking a re-matched rate instead of the planned offer", {
+          context: this.context,
+          flightId: flight.id,
+          bookingId: booking.id,
+          pnr: booking.pnr,
+          attemptId,
+          ...check.replacement,
+        });
+        await this.cancelledFlightsRepository.saveRateReplacement(
+          {
+            cancelledFlightId: flight.id,
+            bookingId: booking.id,
+            pnr: booking.pnr,
+            hotelBookingId: attemptId,
+            hotelCode: input.hotel?.hotelCode ?? check.hotelCode ?? null,
+            replacement: check.replacement,
+          },
+          requestLogger,
         );
       }
       // The airline's pay-at-property mode is Exclude: a rate that turns out

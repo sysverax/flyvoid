@@ -144,6 +144,11 @@ export const config = {
       process.env.HOTEL_BOOKING_PLAN_TTL_MS ?? String(60 * 60 * 1000),
       10,
     ),
+    // When the planned supplier offer is gone at booking time, a re-matched
+    // rate of the same room is accepted only up to this % above the planned price.
+    rateRematchMaxIncreasePct: parseFloat(
+      process.env.RATE_REMATCH_MAX_INCREASE_PCT ?? "5",
+    ),
     // MANUAL_CHECK bookings are re-checked with the supplier this long after
     // a run, and again after each interval, this many times in total.
     postRunCheckIntervalMs: parseInt(
@@ -191,6 +196,8 @@ export const config = {
     ratehawk: {
       apiKey: process.env.RATEHAWK_API_KEY ?? "",
       userId: process.env.RATEHAWK_USER_ID ?? "",
+      // Diagnostics only: log this hotel id's raw search response (hash fields).
+      debugHid: process.env.RATEHAWK_DEBUG_HID ?? "",
     },
   },
   hotelContent: {

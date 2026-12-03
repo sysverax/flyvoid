@@ -14,6 +14,7 @@ import {
 } from "../../src/cancelled-flights/entities/enums";
 import { resolveHotelSelectionConfig } from "../../src/cancelled-flights/hotel-selection/config";
 import { config } from "../../src/config/config";
+import { RateReplacementRejectedError } from "../../src/cancelled-flights/hotel-providers/hotel-provider.interface";
 
 /**
  * The real allocation run plans with the hotel selection engine: the PNR's
@@ -118,6 +119,8 @@ function setup(
   const flight = options.flight ?? newFlight();
   const repository = {
     findFreshPlanBookingIds: jest.fn(async () => new Set<number>()),
+    findBookingIdsWithLegacyRateKeys: jest.fn(async () => new Set<number>()),
+    saveRateReplacement: jest.fn(async () => undefined),
     savePnrPlans: jest.fn(async (..._args: any[]) => undefined),
     markPnrFailed: jest.fn(async (..._args: any[]) => true),
     findHotelSelectionOverrides: jest.fn(async (..._args: any[]) => options.overrides ?? {}),
@@ -558,5 +561,170 @@ describe("search at the largest radius, with multi-room orders", () => {
     provider.searchMultiRoomOrders.mockRejectedValue(new NotFoundException());
     const result = await search();
     expect(result.hotels).toEqual([]);
+  });
+});
+
+describe("booking: the planned offer is gone or dearer than allowed", () => {
+  const replacement = (reason: "above_tolerance" | "offer_gone" | "rematched_within_tolerance") => ({
+    plannedRateKey: "rh2.planned",
+    plannedPrice: 117,
+    bookedRateKey: reason === "rematched_within_tolerance" ? "rh2.booked" : null,
+    bookedPrice: reason === "offer_gone" ? null : reason === "above_tolerance" ? 130 : 120,
+    currency: "USD",
+    matchedBy: reason === "offer_gone" ? "none" : "room_group_and_meal",
+    reason,
+  });
+  const goodCheck = {
+    hotelCode: "A",
+    hotelName: "Hotel A",
+    category: "",
+    address: null,
+    checkInDate: STAY.checkIn,
+    checkOutDate: STAY.checkOut,
+    roomName: "Room",
+    boardName: "RO",
+    adults: 1,
+    children: 1,
+    netPrice: 120,
+    currency: "USD",
+    cancellationPolicies: [],
+    rateComments: null,
+    priceChanged: true,
+    taxesAtProperty: [],
+  };
+
+  function bookingStep(checkRate: (...args: any[]) => Promise<any>) {
+    const repository = {
+      startBookingAttempt: jest.fn(async (..._args: any[]) => ({ started: true, attempt: { id: 55 } })),
+      finishBookingAttempt: jest.fn(async (..._args: any[]) => ({ updated: true, allocation: null })),
+      markAttemptRequestSent: jest.fn(async (..._args: any[]) => true),
+      recordProviderOrder: jest.fn(async (..._args: any[]) => true),
+      releaseWalletShare: jest.fn(async (..._args: any[]) => undefined),
+      saveRateReplacement: jest.fn(async (..._args: any[]) => undefined),
+    };
+    const provider = {
+      checkRate: jest.fn(checkRate),
+      bookHotel: jest.fn(async (..._args: any[]) => {
+        throw new ServiceUnavailableException("stop here");
+      }) as jest.Mock<(...args: any[]) => Promise<any>>,
+    };
+    const service = new HotelAllocationService(repository as any, provider as any, {} as any, {} as any) as any;
+    const book = () =>
+      service.attemptHotelBooking({
+        flight: { id: 7, airlineId: 3, airline: {} },
+        booking: { id: 21, pnr: "TBA01A", firstName: "Ana", lastName: "Lee", residency: "ae", adults: 1, children: 1 },
+        stay: STAY,
+        rooms: [{ rateKey: "rh2.planned", shape: { adults: 1, children: 1 } }],
+        hotel: { hotelCode: "A", hotelName: "Hotel A", category: "" },
+        platformFeePercentage: 10,
+        requestId: "req",
+        requestLogger: logger,
+      });
+    return { repository, provider, book };
+  }
+
+  it.each([
+    ["above_tolerance", HotelBookingFailureCode.RATE_PRICE_ABOVE_TOLERANCE],
+    ["offer_gone", HotelBookingFailureCode.RATE_OFFER_GONE],
+  ] as const)("%s: fails the attempt with its own code, saves the record, books nothing", async (reason, code) => {
+    const { repository, provider, book } = bookingStep(async () => {
+      throw new RateReplacementRejectedError("refused", replacement(reason));
+    });
+
+    const outcome = await book();
+
+    expect(outcome.kind).toBe("rejected");
+    expect(outcome.error).toBeInstanceOf(RateReplacementRejectedError);
+    expect(provider.bookHotel).not.toHaveBeenCalled();
+    const [, , changes] = repository.finishBookingAttempt.mock.calls[0] as any[];
+    expect(changes.failureCode).toBe(code);
+    expect(repository.saveRateReplacement).toHaveBeenCalledWith(
+      {
+        cancelledFlightId: 7,
+        bookingId: 21,
+        pnr: "TBA01A",
+        hotelBookingId: 55,
+        hotelCode: "A",
+        replacement: replacement(reason),
+      },
+      logger,
+    );
+  });
+
+  it("books a re-matched rate within the allowed increase and saves the record", async () => {
+    const { repository, provider, book } = bookingStep(async () => ({
+      ...goodCheck,
+      replacement: replacement("rematched_within_tolerance"),
+    }));
+
+    await book();
+
+    expect(repository.saveRateReplacement).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pnr: "TBA01A",
+        hotelBookingId: 55,
+        replacement: replacement("rematched_within_tolerance"),
+      }),
+      logger,
+    );
+    expect(provider.bookHotel).toHaveBeenCalledTimes(1);
+  });
+
+  it("the booking loop skips that hotel's other rates and tries the next candidate hotel", async () => {
+    const service = new HotelAllocationService(
+      { markPnrFailed: jest.fn(async () => true) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    ) as any;
+    const option = (rateKey: string, netPrice: number) => ({
+      rateKey,
+      adults: 1,
+      children: 1,
+      netPrice,
+      allotment: 5,
+      inPool: true,
+    });
+    const candidate = (id: number, hotelCode: string, rateOptions: any[]) => ({
+      id,
+      planId: "plan-1",
+      hotelCode,
+      hotelName: `Hotel ${hotelCode}`,
+      category: "",
+      stars: 4,
+      tier: "pool",
+      estimatedPrice: rateOptions[0].netPrice,
+      rooms: [{ adults: 1, children: 1, roomsNeeded: 1, rateOptions }],
+    });
+    // Hotel A has a second rate; without the skip the loop would try it next.
+    const candidates = [
+      candidate(1, "A", [option("rh2.a-117", 117), option("rh2.a-150", 150)]),
+      candidate(2, "B", [option("rh2.b-120", 120)]),
+    ];
+    const tried: string[] = [];
+    service.attemptHotelBooking = jest.fn(async (input: any) => {
+      tried.push(`${input.hotel.hotelCode}:${input.rooms[0].rateKey}`);
+      return input.hotel.hotelCode === "A"
+        ? {
+            kind: "rejected",
+            reason: "refused",
+            error: new RateReplacementRejectedError("refused", replacement("above_tolerance")),
+          }
+        : { kind: "confirmed" };
+    });
+
+    await service.bookPlannedPnr(
+      { flight: newFlight(), stay: STAY, requestId: "req", requestLogger: logger, runId: "run-1", platformFeePercentage: 10 },
+      {
+        ledger: new AllotmentLedger(new Map([["rh2.a-117", 5], ["rh2.a-150", 5], ["rh2.b-120", 5]])),
+        contentCache: new Map(),
+        restrictedHotels: new Set<string>(),
+      },
+      booking(1, 1, 1),
+      candidates,
+      [],
+    );
+
+    expect(tried).toEqual(["A:rh2.a-117", "B:rh2.b-120"]);
   });
 });

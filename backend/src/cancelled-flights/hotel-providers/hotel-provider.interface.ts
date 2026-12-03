@@ -182,6 +182,44 @@ export interface HotelRateCheck {
   taxesAtProperty?: TaxAtProperty[];
   /** Set when the rate books several rooms as one order; prices are the order total. */
   rooms?: Array<{ adults: number; children: number }>;
+  /**
+   * Set when the planned supplier offer was gone and another rate of the same
+   * room was accepted within the allowed price increase.
+   */
+  replacement?: RateReplacement;
+}
+
+/** How a planned rate was re-found at booking time, or why it could not be. */
+export interface RateReplacement {
+  plannedRateKey: string;
+  plannedPrice: number | null;
+  /** Key of the offer actually booked; null when it was refused. */
+  bookedRateKey: string | null;
+  bookedPrice: number | null;
+  currency: string | null;
+  /** How the offer was found, e.g. room_group_and_meal, or none. */
+  matchedBy: string;
+  reason: RateReplacementReason;
+}
+
+export type RateReplacementReason =
+  | "rematched_within_tolerance"
+  | "above_tolerance"
+  | "offer_gone";
+
+/**
+ * The planned offer cannot be booked as planned (gone, or the only matching
+ * rate costs more than the allowed increase): the booking loop moves on to the
+ * next candidate hotel. Nothing was booked.
+ */
+export class RateReplacementRejectedError extends Error {
+  constructor(
+    message: string,
+    readonly replacement: RateReplacement,
+  ) {
+    super(message);
+    this.name = "RateReplacementRejectedError";
+  }
 }
 
 export interface HotelBookingResult {

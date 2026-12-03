@@ -11,6 +11,7 @@ import { BookingImportFailureEntity } from "./entities/booking-import-failure.en
 import { HotelAllocationOptionEntity } from "./entities/hotel-allocation-option.entity";
 import { HotelBookingEntity } from "./entities/hotel-booking.entity";
 import { HotelBookingRoomEntity } from "./entities/hotel-booking-room.entity";
+import { HotelRateReplacementEntity } from "./entities/hotel-rate-replacement.entity";
 import { HotelEntity } from "./entities/hotel.entity";
 import { HotelSplitPreviewEntity } from "./entities/hotel-split-preview.entity";
 import { RecommendationJobEntity } from "./entities/recommendation-job.entity";
@@ -47,6 +48,7 @@ import { PdfService } from "../common/pdf/pdf.service";
       HotelAllocationOptionEntity,
       HotelBookingEntity,
       HotelBookingRoomEntity,
+      HotelRateReplacementEntity,
       SupplierWebhookTokenEntity,
       HotelSplitPreviewEntity,
       RecommendationJobEntity,
