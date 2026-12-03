@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { createLogger, transports } from "winston";
 import { HotelAllocationService } from "../../src/cancelled-flights/hotel-allocation.service";
 import { TravelClass } from "../../src/cancelled-flights/entities/enums";
-import { toEngineHotels } from "../../src/cancelled-flights/hotel-selection/recommendation";
+import {
+  findPlanPriceMismatches,
+  PlanPriceMismatchError,
+  toEngineHotels,
+} from "../../src/cancelled-flights/hotel-selection/recommendation";
 import { config } from "../../src/config/config";
 
 /**
@@ -345,5 +349,111 @@ describe("toEngineHotels", () => {
       ["SOLD_OUT", "no_valid_rates"],
     ]);
     expect(result.skippedRates).toBe(2);
+  });
+});
+
+describe("recommendation response: rooms, prices and the no-fee factor", () => {
+  it("hotels[].rooms lists every room booked at the hotel, not only the first PNR's", async () => {
+    const { run } = setup({
+      hotels: [hotel("A", 4, 2, 100, 5)],
+      bookings: [booking(1), booking(2), booking(3)],
+    });
+    const result = await run();
+    const [a] = result.splits[0].hotels;
+    expect(a.assignedPnrs).toEqual(["PNR1", "PNR2", "PNR3"]);
+    expect(a.rooms).toEqual([
+      expect.objectContaining({ rateKey: "rk-A", roomsNeeded: 3, netPrice: 100 }),
+    ]);
+  });
+
+  it("each PNR's price is its rooms' netPrice", async () => {
+    const { run } = setup({
+      hotels: [hotel("A", 4, 2, 100, 2), hotel("B", 4, 3, 130, 5)],
+      bookings: [booking(1), booking(2), booking(3)],
+    });
+    const result = await run();
+    for (const pnr of result.splits[0].pnrs) {
+      const rooms = pnr.recommended.rooms;
+      expect(rooms.reduce((sum: number, r: any) => sum + r.netPrice * r.roomsNeeded, 0)).toBe(
+        pnr.recommended.price,
+      );
+    }
+  });
+
+  it("no-fee is null when its weight is 0 (Exclude) and 1 for a hotel with no fee otherwise", async () => {
+    const exclude = await setup({ hotels: [hotel("A", 4, 2, 100, 5)], bookings: [booking(1)] }).run();
+    const excluded = exclude.splits[0].pnrs[0].recommended;
+    expect(excluded.weights.noFee).toBe(0);
+    expect(excluded.factors.noFee).toBeNull();
+
+    const airlinePays = await setup({
+      hotels: [hotel("A", 4, 2, 100, 5)],
+      bookings: [booking(1)],
+      overrides: { payAtPropertyMode: "AIRLINE_PAYS" },
+    }).run();
+    const paid = airlinePays.splits[0].pnrs[0].recommended;
+    expect(paid.weights.noFee).toBeGreaterThan(0);
+    expect(paid.factors.noFee).toBe(1);
+  });
+});
+
+describe("plan price safety check", () => {
+  const supplierRate = (rateKey: string, netPrice: number) =>
+    ({ rateKey, netPrice, allotment: 5, adults: 1, children: 1 }) as any;
+  const bundle = (rateKey: string, price: number) => ({
+    rateKeys: [{ rateKey, rooms: 1 }],
+    price,
+    fees: [],
+    roomCount: 1,
+    rooms: [{ rateKey, shape: { adults: 1, children: 1 } }],
+  });
+  const hotels = [{ hotelCode: "W", rates: [supplierRate("k117", 117), supplierRate("k187", 187)] }] as any;
+
+  it("passes when every placement costs exactly its rates", () => {
+    expect(
+      findPlanPriceMismatches(
+        [{ pnr: "P1", hotelCode: "W", bundle: bundle("k117", 117), candidates: [] }],
+        hotels,
+      ),
+    ).toBeNull();
+  });
+
+  it("names each placement whose price is not its rates' price (shown 117, key of the 187 room)", () => {
+    const error = findPlanPriceMismatches(
+      [
+        {
+          pnr: "P1",
+          hotelCode: "W",
+          bundle: bundle("k187", 117),
+          candidates: [{ hotelCode: "W", score: 1, bundle: bundle("k187", 117) }],
+        },
+        { pnr: "P2", hotelCode: "W", bundle: bundle("gone", 117), candidates: [] },
+      ],
+      hotels,
+    );
+    expect(error).toBeInstanceOf(PlanPriceMismatchError);
+    expect(error!.mismatches).toEqual([
+      { pnr: "P1", hotelCode: "W", planned: 117, rates: 187 },
+      { pnr: "P1", hotelCode: "W", planned: 117, rates: 187 },
+      { pnr: "P2", hotelCode: "W", planned: 117, rates: null },
+    ]);
+    expect(error!.message).toContain("PNR P1 at W: planned 117, rates 187");
+  });
+
+  it("toEngineHotels keeps only the first rate of a repeated key and reports it", () => {
+    const source = {
+      hotelCode: "W",
+      hotelName: "Westin",
+      stars: 4,
+      latitude: AIRPORT.latitude,
+      longitude: AIRPORT.longitude,
+      rates: [
+        { ...supplierRate("same", 117), currency: "USD" },
+        { ...supplierRate("same", 187), currency: "USD" },
+      ],
+    } as any;
+    const result = toEngineHotels([source], AIRPORT, "USD");
+    expect(result.hotels[0].rates.map((r) => r.price)).toEqual([117]);
+    expect(result.duplicateRateKeys).toEqual([{ hotelCode: "W", rateKey: "same" }]);
   });
 });

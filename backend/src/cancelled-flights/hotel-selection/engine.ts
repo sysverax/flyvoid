@@ -83,7 +83,8 @@ export interface FactorScores {
   distance: number;
   stars: number;
   capacity: number;
-  noFee: number;
+  /** 1 for no fee down to 0 for the highest fee; null when the factor's weight is 0 (not scored). */
+  noFee: number | null;
 }
 
 export interface EngineBundle {
@@ -513,9 +514,10 @@ export function runHotelSelection(input: EngineInput): EngineResult {
               capacityUnits(hotel, pnr.splits, pnrsLeft),
               pnrsLeft,
             ),
+            // Not scored when it carries no weight (Exclude mode: no fees at all).
             noFee:
-              mode === PayAtPropertyMode.EXCLUDE
-                ? 0
+              weights.noFee === 0
+                ? null
                 : comparable
                   ? noFeeScore(feePerRoomNight, highestFee)
                   : noFeeYesNo(feePerRoomNight),
@@ -525,7 +527,7 @@ export function runHotelSelection(input: EngineInput): EngineResult {
               factors.distance * weights.distance +
               factors.stars * weights.stars +
               factors.capacity * weights.capacity +
-              factors.noFee * weights.noFee) /
+              (factors.noFee ?? 0) * weights.noFee) /
             100;
           scored.push({ hotel, bundle, factors, total });
         }

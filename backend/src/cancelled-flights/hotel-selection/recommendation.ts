@@ -2,6 +2,7 @@ import { distanceKm } from "../../common/utils/geo.util";
 import { CandidateRoomPlan } from "../entities/hotel-allocation-option.entity";
 import {
   AvailabilityHotel,
+  AvailabilityRoomRate,
   RoomOccupancy,
 } from "../hotel-providers/hotel-provider.interface";
 import {
@@ -9,7 +10,12 @@ import {
   PlannedCandidate,
   shapeKey,
 } from "../hotel-allocation.planner";
-import { EngineBundle, EngineCandidate, EngineHotel } from "./engine";
+import {
+  EngineBundle,
+  EngineCandidate,
+  EngineHotel,
+  EngineRate,
+} from "./engine";
 import { summarizePayAtProperty } from "./fees";
 import { DroppedHotel } from "./sanitize";
 
@@ -19,6 +25,130 @@ export interface EngineHotels {
   dropped: DroppedHotel[];
   /** Rates left out because they are not priced in the platform currency. */
   skippedRates: number;
+  /** Rates left out because another rate of the hotel already had their key. */
+  duplicateRateKeys: Array<{ hotelCode: string; rateKey: string }>;
+}
+
+/**
+ * A supplier rate as the engine sees it: room price (platform currency),
+ * allotment and pay-at-property fees (kept in the supplier's currency).
+ * Null when the rate cannot be used: another currency, or no rooms left.
+ */
+export function toEngineRate(
+  rate: AvailabilityRoomRate,
+  currency: string,
+): EngineRate | "other_currency" | null {
+  if (rate.currency?.toUpperCase() !== currency.toUpperCase()) {
+    return "other_currency";
+  }
+  if (!((rate.allotment ?? 0) > 0)) return null;
+  return {
+    rateKey: rate.rateKey,
+    price: rate.netPrice,
+    allotment: rate.allotment ?? 0,
+    adults: rate.adults,
+    children: rate.children,
+    childrenAges: rate.childrenAges,
+    rooms: rate.rooms,
+    fees: summarizePayAtProperty(rate.taxesAtProperty),
+  };
+}
+
+/**
+ * Keeps the first rate of each key. Every stock, price and booking lookup is
+ * by rate key, so two rates sharing one would mix up their rooms and prices;
+ * suppliers give one key per offer, so a repeat is a supplier-adapter bug.
+ */
+export function dropDuplicateRateKeys<T extends { rateKey: string }>(
+  rates: T[],
+): { rates: T[]; duplicates: string[] } {
+  const seen = new Set<string>();
+  const kept: T[] = [];
+  const duplicates: string[] = [];
+  for (const rate of rates) {
+    if (seen.has(rate.rateKey)) {
+      duplicates.push(rate.rateKey);
+      continue;
+    }
+    seen.add(rate.rateKey);
+    kept.push(rate);
+  }
+  return { rates: kept, duplicates };
+}
+
+export class PlanPriceMismatchError extends Error {
+  constructor(
+    readonly mismatches: Array<{
+      pnr: string;
+      hotelCode: string;
+      planned: number;
+      rates: number | null;
+    }>,
+  ) {
+    super(
+      `Plan price mismatch: the planned price is not the price of the planned rates for ${mismatches.length} placement(s) (${mismatches
+        .slice(0, 5)
+        .map(
+          (m) =>
+            `PNR ${m.pnr} at ${m.hotelCode}: planned ${m.planned}, rates ${m.rates ?? "not found"}`,
+        )
+        .join("; ")})`,
+    );
+    this.name = "PlanPriceMismatchError";
+  }
+}
+
+/** Room price of a bundle from the supplier rates: per room, or once for a multiroom order rate. */
+export function bundleRatePrice(
+  bundle: EngineBundle,
+  rateByKey: Map<string, AvailabilityRoomRate>,
+): number | null {
+  let total = 0;
+  for (const { rateKey, rooms } of bundle.rateKeys) {
+    const rate = rateByKey.get(rateKey);
+    if (!rate) return null;
+    total += rate.rooms ? rate.netPrice : rate.netPrice * rooms;
+  }
+  return total;
+}
+
+/**
+ * Safety check after planning: every placement's price (and each fallback
+ * hotel's) must be exactly the price of the rates it would book. A difference
+ * means the plan would book other rooms than it priced, so it must not run.
+ */
+export function findPlanPriceMismatches(
+  assignments: Array<{
+    pnr: string;
+    hotelCode: string;
+    bundle: EngineBundle;
+    candidates: EngineCandidate[];
+  }>,
+  hotels: AvailabilityHotel[],
+): PlanPriceMismatchError | null {
+  const rateByKey = new Map<string, AvailabilityRoomRate>();
+  for (const hotel of hotels) {
+    for (const rate of hotel.rates) rateByKey.set(rate.rateKey, rate);
+  }
+  const mismatches: PlanPriceMismatchError["mismatches"] = [];
+  for (const assignment of assignments) {
+    const placements = [
+      { hotelCode: assignment.hotelCode, bundle: assignment.bundle },
+      ...assignment.candidates,
+    ];
+    for (const { hotelCode, bundle } of placements) {
+      const rates = bundleRatePrice(bundle, rateByKey);
+      if (rates === null || Math.abs(rates - bundle.price) > 0.005) {
+        mismatches.push({
+          pnr: assignment.pnr,
+          hotelCode,
+          planned: bundle.price,
+          rates,
+        });
+      }
+    }
+  }
+  return mismatches.length ? new PlanPriceMismatchError(mismatches) : null;
 }
 
 /**
@@ -34,7 +164,12 @@ export function toEngineHotels(
   airport: { latitude: number; longitude: number },
   currency: string,
 ): EngineHotels {
-  const result: EngineHotels = { hotels: [], dropped: [], skippedRates: 0 };
+  const result: EngineHotels = {
+    hotels: [],
+    dropped: [],
+    skippedRates: 0,
+    duplicateRateKeys: [],
+  };
   for (const hotel of hotels) {
     const latitude = Number(hotel.latitude);
     const longitude = Number(hotel.longitude);
@@ -51,25 +186,18 @@ export function toEngineHotels(
       });
       continue;
     }
-    const rates = hotel.rates.flatMap((rate) => {
-      if (rate.currency?.toUpperCase() !== currency.toUpperCase()) {
+    const usable = hotel.rates.flatMap((rate) => {
+      const mapped = toEngineRate(rate, currency);
+      if (mapped === "other_currency") {
         result.skippedRates += 1;
         return [];
       }
-      if (!((rate.allotment ?? 0) > 0)) return [];
-      return [
-        {
-          rateKey: rate.rateKey,
-          price: rate.netPrice,
-          allotment: rate.allotment ?? 0,
-          adults: rate.adults,
-          children: rate.children,
-          childrenAges: rate.childrenAges,
-          rooms: rate.rooms,
-          fees: summarizePayAtProperty(rate.taxesAtProperty),
-        },
-      ];
+      return mapped ? [mapped] : [];
     });
+    const { rates, duplicates } = dropDuplicateRateKeys(usable);
+    for (const rateKey of duplicates) {
+      result.duplicateRateKeys.push({ hotelCode: hotel.hotelCode, rateKey });
+    }
     if (rates.length === 0) {
       result.dropped.push({
         hotelCode: hotel.hotelCode,
@@ -94,6 +222,7 @@ export function leftOutWarnings(
   dropped: DroppedHotel[],
   skippedRates: number,
   currency: string,
+  duplicateRateKeys = 0,
 ): string[] {
   const warnings: string[] = [];
   const labels: Record<DroppedHotel["reason"], string> = {
@@ -110,6 +239,11 @@ export function leftOutWarnings(
   if (skippedRates > 0) {
     warnings.push(
       `${skippedRates} rate(s) were not considered: not priced in ${currency}`,
+    );
+  }
+  if (duplicateRateKeys > 0) {
+    warnings.push(
+      `${duplicateRateKeys} rate(s) were not considered: their rate key repeats another rate's`,
     );
   }
   return warnings;
