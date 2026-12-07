@@ -138,6 +138,8 @@ export interface ImportBookingResponse {
   summary: {
     totalBookings: number;
     validBookings: number;
+    /** Rows already on the flight with the same details (skipped). */
+    skippedBookings?: number;
     errorBookings: number;
   };
 }
