@@ -767,6 +767,7 @@ export default function CancellationWizard({
   const [importSummary, setImportSummary] = useState<{
     totalBookings: number;
     validBookings: number;
+    skippedBookings?: number;
     errorBookings: number;
   } | null>(null);
   // Failed CSV rows, kept on the server until fixed or deleted.
@@ -844,9 +845,27 @@ export default function CancellationWizard({
   const fetchBookings = async (fId: number) => {
     setIsLoadingBookings(true);
     try {
-      const res = await cancellationService.listBookings(fId);
-      const bookingsData =
-        res?.data?.bookings || (Array.isArray(res?.data) ? res.data : []);
+      // Load every page: the list endpoint is paged (max 200 per page), and
+      // the counts, tables and review steps all work from this full list.
+      const PAGE_SIZE = 200;
+      let bookingsData: any[] = [];
+      for (let page = 1; ; page++) {
+        const res = await cancellationService.listBookings(fId, {
+          page,
+          limit: PAGE_SIZE,
+        });
+        const pageRows =
+          res?.data?.bookings || (Array.isArray(res?.data) ? res.data : []);
+        if (!Array.isArray(pageRows)) break;
+        bookingsData = bookingsData.concat(pageRows);
+        const total = Number(res?.data?.totalBookings);
+        if (
+          pageRows.length < PAGE_SIZE ||
+          (Number.isFinite(total) && bookingsData.length >= total)
+        ) {
+          break;
+        }
+      }
       if (Array.isArray(bookingsData)) {
         const mapped: ManualBooking[] = bookingsData.map((b: any) => ({
           id: String(b.id),
@@ -2551,7 +2570,17 @@ export default function CancellationWizard({
                         {manifestFileName}
                       </h4>
                       <p className="text-sm text-emerald-600">
-                        Upload complete. Loaded {addedBookings.length} bookings.
+                        {importSummary
+                          ? `Upload complete. ${importSummary.totalBookings} rows in file: ${importSummary.validBookings} imported${
+                              importSummary.skippedBookings
+                                ? `, ${importSummary.skippedBookings} already added`
+                                : ""
+                            }${
+                              importSummary.errorBookings
+                                ? `, ${importSummary.errorBookings} failed`
+                                : ""
+                            }.`
+                          : `Upload complete. Loaded ${addedBookings.length} bookings.`}
                       </p>
                       <button
                         type="button"
