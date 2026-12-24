@@ -20,17 +20,83 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Start RDS instance
+      # Only "stopped" RDS instances can be started. AWS also auto-starts a
+      # stopped instance after 7 days, so it may already be running.
+      - name: Start RDS instance (if stopped)
+        env:
+          RDS_ID: ${{ secrets.RDS_INSTANCE_ID }}
         run: |
-          aws rds start-db-instance --db-instance-identifier "${{ secrets.RDS_INSTANCE_ID }}"
+          set -euo pipefail
+          rds_status() {
+            aws rds describe-db-instances --db-instance-identifier "$RDS_ID" \
+              --query 'DBInstances[0].DBInstanceStatus' --output text
+          }
+          STATUS=$(rds_status)
+          echo "RDS status: $STATUS"
 
-      - name: Start EC2 instance
+          if [ "$STATUS" = "stopping" ]; then
+            echo "RDS is still stopping; waiting until it is stopped..."
+            for i in $(seq 1 60); do
+              sleep 20
+              STATUS=$(rds_status)
+              echo "  attempt $i: $STATUS"
+              [ "$STATUS" = "stopped" ] && break
+            done
+          fi
+
+          case "$STATUS" in
+            stopped|inaccessible-encryption-credentials-recoverable|incompatible-network)
+              aws rds start-db-instance --db-instance-identifier "$RDS_ID" > /dev/null
+              echo "RDS start requested"
+              ;;
+            available|starting|backing-up|modifying|configuring-enhanced-monitoring|configuring-log-exports|maintenance|upgrading|rebooting|storage-optimization)
+              echo "RDS is already running or starting ($STATUS); nothing to do"
+              ;;
+            *)
+              echo "::error::RDS is in state '$STATUS' and cannot be started"
+              exit 1
+              ;;
+          esac
+
+      # Only "stopped" EC2 instances can be started; wait out a stop in progress.
+      - name: Start EC2 instance (if stopped)
+        env:
+          EC2_ID: ${{ secrets.EC2_INSTANCE_ID }}
         run: |
-          aws ec2 start-instances --instance-ids "${{ secrets.EC2_INSTANCE_ID }}"
+          set -euo pipefail
+          STATE=$(aws ec2 describe-instances --instance-ids "$EC2_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' --output text)
+          echo "EC2 state: $STATE"
+
+          if [ "$STATE" = "stopping" ]; then
+            echo "EC2 is still stopping; waiting until it is stopped..."
+            aws ec2 wait instance-stopped --instance-ids "$EC2_ID"
+            STATE=stopped
+          fi
+
+          case "$STATE" in
+            stopped)
+              aws ec2 start-instances --instance-ids "$EC2_ID" > /dev/null
+              echo "EC2 start requested"
+              ;;
+            running|pending)
+              echo "EC2 is already running or starting ($STATE); nothing to do"
+              ;;
+            *)
+              echo "::error::EC2 is in state '$STATE' and cannot be started"
+              exit 1
+              ;;
+          esac
 
       - name: Wait for EC2 to be running
         run: |
           aws ec2 wait instance-running --instance-ids "${{ secrets.EC2_INSTANCE_ID }}"
+
+      # The backend needs the database, so wait for it before deploying.
+      - name: Wait for RDS to be available
+        run: |
+          aws rds wait db-instance-available --db-instance-identifier "${{ secrets.RDS_INSTANCE_ID }}"
+          echo "RDS is available"
 
       - name: Wait for SSH to accept connections
         run: |
