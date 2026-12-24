@@ -14,13 +14,60 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Stop EC2 instance
+      - name: Stop EC2 instance (if running)
+        env:
+          EC2_ID: ${{ secrets.EC2_INSTANCE_ID }}
         run: |
-          aws ec2 stop-instances --instance-ids "${{ secrets.EC2_INSTANCE_ID }}"
+          set -euo pipefail
+          STATE=$(aws ec2 describe-instances --instance-ids "$EC2_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' --output text)
+          echo "EC2 state: $STATE"
 
-      - name: Stop RDS instance
+          if [ "$STATE" = "pending" ]; then
+            echo "EC2 is still starting; waiting until it is running..."
+            aws ec2 wait instance-running --instance-ids "$EC2_ID"
+            STATE=running
+          fi
+
+          case "$STATE" in
+            running)
+              aws ec2 stop-instances --instance-ids "$EC2_ID" > /dev/null
+              echo "EC2 stop requested"
+              ;;
+            stopped|stopping)
+              echo "EC2 is already stopped or stopping ($STATE); nothing to do"
+              ;;
+            *)
+              echo "::error::EC2 is in state '$STATE' and cannot be stopped"
+              exit 1
+              ;;
+          esac
+
+      # Only "available" RDS instances can be stopped; wait out a start in progress.
+      - name: Stop RDS instance (if running)
+        env:
+          RDS_ID: ${{ secrets.RDS_INSTANCE_ID }}
         run: |
-          aws rds stop-db-instance --db-instance-identifier "${{ secrets.RDS_INSTANCE_ID }}"
+          set -euo pipefail
+          STATUS=$(aws rds describe-db-instances --db-instance-identifier "$RDS_ID" \
+            --query 'DBInstances[0].DBInstanceStatus' --output text)
+          echo "RDS status: $STATUS"
+
+          case "$STATUS" in
+            stopped|stopping)
+              echo "RDS is already stopped or stopping ($STATUS); nothing to do"
+              exit 0
+              ;;
+            available)
+              ;;
+            *)
+              echo "RDS is busy ($STATUS); waiting until it is available..."
+              aws rds wait db-instance-available --db-instance-identifier "$RDS_ID"
+              ;;
+          esac
+
+          aws rds stop-db-instance --db-instance-identifier "$RDS_ID" > /dev/null
+          echo "RDS stop requested"
 
       - name: Done
         run: echo "Stop commands sent. EC2 and RDS will finish stopping in a few minutes."
