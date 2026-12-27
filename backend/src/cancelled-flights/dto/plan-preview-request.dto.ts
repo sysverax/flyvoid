@@ -131,9 +131,9 @@ export class SplitPreviewSplitDto {
     description: "How many allocations (PNRs) need this split.",
     example: 3,
     minimum: 1,
-    maximum: 100,
+    maximum: 500,
   })
-  @Max(100, { message: "allocation can be at most 100" })
+  @Max(500, { message: "allocation can be at most 500" })
   @Min(1, { message: "allocation must be at least 1" })
   @IsInt({ message: "allocation must be an integer" })
   allocation!: number;
@@ -197,7 +197,7 @@ export class SplitPreviewRequestDto {
   @ApiProperty({ type: [SplitPreviewSplitDto] })
   @ValidateNested({ each: true })
   @Type(() => SplitPreviewSplitDto)
-  @ArrayMaxSize(10, { message: "splits can have at most 10 room splits" })
+  @ArrayMaxSize(50, { message: "splits can have at most 50 room splits" })
   @ArrayMinSize(1, { message: "splits must have at least 1 room split" })
   @IsArray({ message: "splits must be an array" })
   splits!: SplitPreviewSplitDto[];
